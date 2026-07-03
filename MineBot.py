@@ -50,6 +50,9 @@ class WindowThread(Thread):
             elif (store := self.vision.seeStoreButton(frame))[0]:
                 self.winCap.leftClick(
                     utils.getRandomMiddle(self.rng, store[1], store[2]))
+            elif (yes := self.vision.seeOk(frame))[0]:
+                self.winCap.leftClick(
+                    utils.getRandomMiddle(self.rng, yes[1], yes[2]))
             elif self.vision.seeMine(frame)[0]:
                 self.winCap.press(0x4B)  # press k
             elif (open := self.vision.seeCardsToOpen(frame))[0]:

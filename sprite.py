@@ -4,10 +4,12 @@ import os
 
 
 class Sprite:
-    def __init__(self, path):
+    def __init__(self, path, shouldNorm = True):
         self.img = cv2.imread(os.path.join('assets', path))
-        self.img = utils.normaliseImg(self.img)
-        self.w, self.h = self.img.shape[::-1]
+        self.shouldNorm = shouldNorm
+        if shouldNorm:
+            self.img = utils.normaliseImg(self.img)
+        self.h, self.w = self.img.shape[:2]
         self.ratioMapping = {}
 
     def getRatio(self, r):

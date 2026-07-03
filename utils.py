@@ -8,8 +8,8 @@ def normaliseImg(img):
     return img
 
 
-def loadSprite(path):
-    return Sprite(path)
+def loadSprite(path, shouldNorm = True):
+    return Sprite(path, shouldNorm=shouldNorm)
 
 
 def detectSprite(screenshotNormed, sprite, r=1):

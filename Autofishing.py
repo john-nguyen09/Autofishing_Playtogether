@@ -8,7 +8,6 @@ from windowcapture import WindowCapture
 from vision import Vision
 import traceback
 import threading
-import json
 
 
 class Autofishing:
@@ -179,7 +178,7 @@ class Autofishing:
             self.winCap.press(0x4F)
             self.wait('slow')
             self.winCap.press(0x4B)
-        time.sleep(8)
+        time.sleep(1)
 
     def ensureInitAddressCounters(self):
         if self.winCap.baloAddr in self.addressCounters:
@@ -333,6 +332,16 @@ class Autofishing:
             if self.vision.seeFishingButton(frame1):
                 skipRetract = True
                 break
+
+            if count % 10 == 0:
+                if (yes := self.vision.seeOk(frame1))[0]:
+                    self.winCap.leftClick(
+                        utils.getRandomMiddle(self.rng, yes[1], yes[2]))
+                    self.wait('nottooslow')
+                elif (yes := self.vision.seeYes(frame))[0]:
+                    self.winCap.leftClick(
+                        utils.getRandomMiddle(self.rng, yes[1], yes[2]))
+                    self.wait('nottooslow')
 
             if previousState != state:
                 previousState = state

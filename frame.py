@@ -6,10 +6,12 @@ import math
 class Frame:
     matrix = None
     normed = None
+    colour = None
 
     def setMatrix(self, matrix, pos=(0, 0), width=None, height=None):
         self.matrix = matrix
         self.normed = None
+        self.colour = None
         self.pos = pos
         self.width = width
         self.height = height
@@ -21,6 +23,12 @@ class Frame:
             self.normed = utils.normaliseImg(self.matrix)
 
         return self.normed
+
+    def getColour(self):
+        if self.colour is None:
+            self.colour = cv2.cvtColor(self.matrix, cv2.COLOR_BGRA2BGR)
+
+        return self.colour
 
     def getPixVal(self, pt, raw=False):
         x = pt[0] - self.origin[0]

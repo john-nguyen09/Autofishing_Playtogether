@@ -12,6 +12,7 @@ from Autofishing import Autofishing
 from ProcessManager import ProcessManager
 from windowcapture import WindowCapture
 from updater import AutoUpdater
+import time
 
 
 class AutofishingProcess(Process):
@@ -29,6 +30,7 @@ class AutofishingProcess(Process):
         self.stopEvent = stopEvent
         self.fishingVariables = fishingVariables or {}
         self.daemon = True
+        self.threadStarted = False
 
     def run(self):
         try:
@@ -50,6 +52,7 @@ class AutofishingProcess(Process):
             if not self.stopEvent.is_set():
                 self.messageQueue.put(
                     f"Starting autofishing on {self.windowName}...\n")
+                self.threadStarted = True
                 bot.startLoop(self.stopEvent)
             else:
                 self.messageQueue.put(
@@ -63,6 +66,7 @@ class AutofishingProcess(Process):
             except SystemExit:
                 os._exit(130)
         finally:
+            self.threadStarted = False
             self.messageQueue.put(
                 f"Fishing process terminated for {self.windowName}\n")
 
@@ -163,7 +167,7 @@ class AutofishingGUI:
         main_frame.pack(fill=tk.BOTH, expand=True)
 
         # Tab control for logs from different windows
-        self.tab_control = ttk.Notebook(main_frame, padding=(10,0,10,0))
+        self.tab_control = ttk.Notebook(main_frame, padding=(10, 0, 10, 0))
         self.tab_control.pack(fill=tk.BOTH, expand=True)
 
         self.tab_control.bind("<<NotebookTabChanged>>", self.on_tab_selected)
@@ -362,8 +366,12 @@ class AutofishingGUI:
         window_name = window_info['name']
 
         if window_name in self.fishing_processes and self.fishing_processes[window_name].is_alive():
-            # Signal the process to stop
+            worker = self.fishing_processes[window_name]
+
             self.stop_events[window_name].set()
+            if not worker.threadStarted:
+                self.message_queues[window_name].put(
+                    f"Terminating process: {window_name}\n")
 
             # Don't wait for it to finish here to avoid blocking GUI
             # The process should terminate on its own
@@ -400,6 +408,12 @@ class AutofishingGUI:
                             if 'Fishing process terminated' in message:
                                 self.root.after(
                                     3000, lambda: self.update_button_state(window_name))
+                            elif message.startswith('Terminating process:'):
+                                worker = self.fishing_processes[window_name]
+                                worker.terminate()
+                                time.sleep(0.1)
+                                if not worker.is_alive():
+                                    worker.join(timeout=1.0)
 
                             log_widget.insert(tk.END, message)
                             log_widget.see(tk.END)  # Auto-scroll to the end

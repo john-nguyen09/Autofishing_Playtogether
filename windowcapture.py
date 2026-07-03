@@ -10,41 +10,64 @@ from frame import Frame
 from ProcessManager import ProcessManager
 import math
 import time
+import threading
 import constants as cs
+
+_capture_lock = threading.Lock()
+
+
+def _release_gdi_resources(hwnd, wDC, dcObj, cDC, dataBitMap):
+    if dataBitMap is not None:
+        try:
+            win32gui.DeleteObject(dataBitMap.GetHandle())
+        except win32ui.error:
+            pass
+    if cDC is not None:
+        try:
+            cDC.DeleteDC()
+        except win32ui.error:
+            pass
+    if dcObj is not None:
+        try:
+            dcObj.DeleteDC()
+        except win32ui.error:
+            pass
+    if wDC is not None:
+        try:
+            win32gui.ReleaseDC(hwnd, wDC)
+        except win32ui.error:
+            pass
 
 
 class WindowCapture:
     # BYTES_SEARCH_PATTERN = b'\x20\x41\xCD\xCC\x4C\x3E.....\x7F\x00\x00.....\x7F'
+    # BYTES_SEARCH_PATTERNS = [
+    #     b'\xAB\xAA\xAA\x3E\xCD\xCC\x4C\x3E\xCD\xCC\xCC\x3D\x00\x00\xA0\x40\xFF\xFF\x00\x00............\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00.....\x76\x00\x00.....\x76\x00\x00\x00\x00\x00\x00............',
+    #     b'\xAB\xAA\xAA\x3E\xCD\xCC\x4C\x3E\xCD\xCC\xCC\x3D\x00\x00\xA0\x40\xFF\xFF\x00\x00............\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00.....\x7F\x00\x00.....\x7F\x00\x00\x00\x00\x00\x00............',
+    #     b'\xAB\xAA\xAA\x3E\xCD\xCC\x4C\x3E\xCD\xCC\xCC\x3D\x00\x00\xA0\x40\xFF\xFF\x00\x00............\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00......\x00\x00......\x00\x00\x00\x00\x00\x00............'
+    # ]
     BYTES_SEARCH_PATTERNS = [
-        b'\xAB\xAA\xAA\x3E\xCD\xCC\x4C\x3E\xCD\xCC\xCC\x3D\x00\x00\xA0\x40\xFF\xFF\x00\x00............\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00.....\x76\x00\x00.....\x76\x00\x00\x00\x00\x00\x00............',
-        b'\xAB\xAA\xAA\x3E\xCD\xCC\x4C\x3E\xCD\xCC\xCC\x3D\x00\x00\xA0\x40\xFF\xFF\x00\x00............\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00.....\x7F\x00\x00.....\x7F\x00\x00\x00\x00\x00\x00............',
-        b'\xAB\xAA\xAA\x3E\xCD\xCC\x4C\x3E\xCD\xCC\xCC\x3D\x00\x00\xA0\x40\xFF\xFF\x00\x00............\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00......\x00\x00......\x00\x00\x00\x00\x00\x00............'
+        b'\xAB\xAA\xAA\x3E\xCD\xCC\x4C\x3E\xCD\xCC\xCC\x3D\x00\x00\xA0\x40\xFF\xFF\x00\x00............\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00.....\x76\x00\x00.....\x76\x00\x00............\x00\x00\x00\x00.',
     ]
     # 012C = 300 - Balo open
     # OFFSET_BALO = 214
-    OFFSET_BALO = 428
+    # OFFSET_BALO = 428
+    OFFSET_BALO = 436
     OFFSET_FISING_STATE = 308
     OFFSET_ROD = 497
     ORIGINAL_WIDTH = 1247
     TITLE_BAR_HEIGHT = 34
-
-    # threading properties
-    stopped = True
-    screenshot = None
-    # properties
-    w = 0
-    h = 0
-    window_rect = None
-    hwnd = None
-    hwndChild = None
-    ratio = 1
-    prevWidth = ORIGINAL_WIDTH
-    frame = Frame()
+    SIDE_BAR_WIDTH = 39
 
     # constructor
     def __init__(self, windowName, headlessPID, noMem=False, messageQueue=None, fishingVariables=None):
         self.messageQueue = messageQueue
         self.windowName = windowName
+        self.w = 0
+        self.h = 0
+        self.ratio = 1
+        self.prevWidth = self.ORIGINAL_WIDTH
+        self.frame = Frame()
         self.hwnd = win32gui.FindWindow(None, windowName)
         if not self.hwnd:
             raise Exception('Window not found: {}'.format(windowName))
@@ -124,25 +147,29 @@ class WindowCapture:
     def partialCapture(self, pos, width, height):
         self.getWindowSize()
 
-        wDC = win32gui.GetWindowDC(self.hwnd)
-        dcObj = win32ui.CreateDCFromHandle(wDC)
-        cDC = dcObj.CreateCompatibleDC()
-        dataBitMap = win32ui.CreateBitmap()
-        dataBitMap.CreateCompatibleBitmap(dcObj, width, height)
-        cDC.SelectObject(dataBitMap)
+        wDC = None
+        dcObj = None
+        cDC = None
+        dataBitMap = None
 
-        cDC.BitBlt((0, 0), (width, height), dcObj,
-                   (int(pos[0] - width / 2), int(pos[1] - height / 2)), win32con.SRCCOPY)
+        with _capture_lock:
+            try:
+                wDC = win32gui.GetWindowDC(self.hwnd)
+                dcObj = win32ui.CreateDCFromHandle(wDC)
+                cDC = dcObj.CreateCompatibleDC()
+                dataBitMap = win32ui.CreateBitmap()
+                dataBitMap.CreateCompatibleBitmap(dcObj, width, height)
+                cDC.SelectObject(dataBitMap)
 
-        bmpinfo = dataBitMap.GetInfo()
-        signedIntsArray = dataBitMap.GetBitmapBits(True)
-        img = np.frombuffer(signedIntsArray, dtype=np.uint8).reshape(
-            (bmpinfo['bmHeight'], bmpinfo['bmWidth'], 4))
+                cDC.BitBlt((0, 0), (width, height), dcObj,
+                           (int(pos[0] - width / 2), int(pos[1] - height / 2)), win32con.SRCCOPY)
 
-        dcObj.DeleteDC()
-        cDC.DeleteDC()
-        win32gui.ReleaseDC(self.hwnd, wDC)
-        win32gui.DeleteObject(dataBitMap.GetHandle())
+                bmpinfo = dataBitMap.GetInfo()
+                signedIntsArray = dataBitMap.GetBitmapBits(True)
+                img = np.frombuffer(signedIntsArray, dtype=np.uint8).reshape(
+                    (bmpinfo['bmHeight'], bmpinfo['bmWidth'], 4))
+            finally:
+                _release_gdi_resources(self.hwnd, wDC, dcObj, cDC, dataBitMap)
 
         frame = Frame()
         frame.setMatrix(img, pos, width, height)
@@ -151,28 +178,32 @@ class WindowCapture:
 
     def capture(self):
         self.getWindowSize()
+        if self.w <= 0 or self.h <= 0:
+            return self.frame
 
-        # get the window image data
-        wDC = win32gui.GetWindowDC(self.hwnd)
-        dcObj = win32ui.CreateDCFromHandle(wDC)
-        cDC = dcObj.CreateCompatibleDC()
-        dataBitMap = win32ui.CreateBitmap()
-        dataBitMap.CreateCompatibleBitmap(dcObj, self.w, self.h)
-        cDC.SelectObject(dataBitMap)
+        wDC = None
+        dcObj = None
+        cDC = None
+        dataBitMap = None
 
-        # cDC.BitBlt((0, 0), (self.w, self.h), dcObj, (0, 0), win32con.SRCCOPY)
-        windll.user32.PrintWindow(self.hwnd, cDC.GetSafeHdc(), 3)
+        with _capture_lock:
+            try:
+                wDC = win32gui.GetWindowDC(self.hwnd)
+                dcObj = win32ui.CreateDCFromHandle(wDC)
+                cDC = dcObj.CreateCompatibleDC()
+                dataBitMap = win32ui.CreateBitmap()
+                dataBitMap.CreateCompatibleBitmap(dcObj, self.w, self.h)
+                cDC.SelectObject(dataBitMap)
 
-        bmpinfo = dataBitMap.GetInfo()
-        signedIntsArray = dataBitMap.GetBitmapBits(True)
-        img = np.frombuffer(signedIntsArray, dtype=np.uint8).reshape(
-            (bmpinfo['bmHeight'], bmpinfo['bmWidth'], 4))
+                # cDC.BitBlt((0, 0), (self.w, self.h), dcObj, (0, 0), win32con.SRCCOPY)
+                windll.user32.PrintWindow(self.hwnd, cDC.GetSafeHdc(), 3)
 
-        # free resources
-        dcObj.DeleteDC()
-        cDC.DeleteDC()
-        win32gui.ReleaseDC(self.hwnd, wDC)
-        win32gui.DeleteObject(dataBitMap.GetHandle())
+                bmpinfo = dataBitMap.GetInfo()
+                signedIntsArray = dataBitMap.GetBitmapBits(True)
+                img = np.frombuffer(signedIntsArray, dtype=np.uint8).reshape(
+                    (bmpinfo['bmHeight'], bmpinfo['bmWidth'], 4))
+            finally:
+                _release_gdi_resources(self.hwnd, wDC, dcObj, cDC, dataBitMap)
 
         self.frame.setMatrix(
             img, width=bmpinfo['bmWidth'], height=bmpinfo['bmHeight'])
@@ -308,8 +339,7 @@ class WindowCapture:
         x = pt[0] - frame.origin[0]
         y = pt[1] - frame.origin[1]
         print(x, y, frame.origin, self.ratio, self.scaleRate)
-        x, y = math.ceil(x / self.scaleRate) * \
-            self.ratio, math.ceil(y / self.scaleRate) * self.ratio
+        x, y = x * self.ratio + 6, y * self.ratio
 
         if x < 0:
             x = 0

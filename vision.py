@@ -16,7 +16,7 @@ class Vision:
         self.claimSprite = utils.loadSprite('claim.png')
         self.storeNowBigSprite = utils.loadSprite('store-now-big.png')
         self.storeNowSmallSprite = utils.loadSprite('store-now-small.png')
-        self.sellNowSprite = utils.loadSprite('sell-now.png')
+        self.sellNowSprite = utils.loadSprite('sell-now.png', shouldNorm=False)
         self.sellNow2Sprite = utils.loadSprite('sell-now-2.png')
         self.fishingButtonSprite = utils.loadSprite('fish-button.png')
         self.brokenRodTitleVi = utils.loadSprite('repair-rod-title-vi.png')
@@ -70,7 +70,7 @@ class Vision:
             return True, sellNow2Detected[1], sellNow2Detected[2]
 
         sellNowDetected = utils.detectSprite(
-            frame.getNormed(), self.sellNowSprite, r=self.winCap.ratio)
+            frame.getColour(), self.sellNowSprite, r=self.winCap.ratio)
 
         return sellNowDetected[0] >= 0.7, sellNowDetected[1], sellNowDetected[2]
 
@@ -197,18 +197,11 @@ class Vision:
                 frame, cs.CAUGHT_FISH_CROWN_COORDS)
             crownedColourAsKey = f"{crownedColour[0]}, {crownedColour[1]}, {crownedColour[2]}"
 
-            mutantSymbolDetected = utils.detectSprite(
-                frame.getNormed(), self.mutantSymbol, r=self.winCap.ratio)
-
-            self.log(f'mutantSymbolDetected: {mutantSymbolDetected}')
             if colourAsKey in cs.FISH_COLOURS:
                 fishColourName = cs.FISH_COLOURS[colourAsKey]
 
             if crownedColourAsKey in cs.CROWN_COLOURS:
                 isCrown = True
-
-            if mutantSymbolDetected[0] >= 0.7:
-                fishColourName = cs.FISH_COLOURS['mutant']
 
             lastCrownedColourAsKey = crownedColourAsKey
             lastColourAsKey = colourAsKey
@@ -219,21 +212,21 @@ class Vision:
 
             time.sleep(0.1)
 
-        # shouldLog = self.rng.integers(low=0, high=100, size=1)[0] < 0.1
+        shouldLog = self.rng.integers(low=0, high=100, size=1)[0] < 1
         self.log(f"colour: {colour}, lastColourAsKey: {lastColourAsKey}, lastCrownedColourAsKey: {lastCrownedColourAsKey}, fishColourName: {fishColourName}, isCrown: {isCrown}")
-        # if shouldLog or fishColourName is None:
-        #     matrix = lastFrame.matrix.copy()
-        #     matrix = cv2.circle(matrix, self.winCap.pointAtResized(
-        #         lastFrame, cs.CAUGHT_FISH_COLOUR_COORDS), 3, (0, 0, 255), 1)
-        #     matrix = cv2.circle(matrix, self.winCap.pointAtResized(
-        #         lastFrame, cs.CAUGHT_FISH_CROWN_COORDS), 3, (0, 0, 255), 1)
-        #     cv2.imwrite(
-        #         f"data2/{int(datetime.now(timezone.utc).timestamp())}.png", matrix)
-        #     with open(f"data2/{int(datetime.now(timezone.utc).timestamp())}.txt", "w") as f:
-        #         f.write(f"colour: {colour}\n")
-        #         f.write(f"lastColourAsKey: {lastColourAsKey}\n")
-        #         f.write(f"lastCrownColourAsKey: {lastCrownedColourAsKey}\n")
-        #         f.write(f"fishColourName: {fishColourName}\n")
-        #         f.write(f"isCrown: {isCrown}\n")
+        if shouldLog or fishColourName is None:
+            matrix = lastFrame.matrix.copy()
+            matrix = cv2.circle(matrix, self.winCap.pointAtResized(
+                lastFrame, cs.CAUGHT_FISH_COLOUR_COORDS), 3, (0, 0, 255), 1)
+            matrix = cv2.circle(matrix, self.winCap.pointAtResized(
+                lastFrame, cs.CAUGHT_FISH_CROWN_COORDS), 3, (0, 0, 255), 1)
+            cv2.imwrite(
+                f"data2/{int(datetime.now(timezone.utc).timestamp())}.png", matrix)
+            with open(f"data2/{int(datetime.now(timezone.utc).timestamp())}.txt", "w") as f:
+                f.write(f"colour: {colour}\n")
+                f.write(f"lastColourAsKey: {lastColourAsKey}\n")
+                f.write(f"lastCrownColourAsKey: {lastCrownedColourAsKey}\n")
+                f.write(f"fishColourName: {fishColourName}\n")
+                f.write(f"isCrown: {isCrown}\n")
 
         return lastFrame, fishColourName, isCrown
