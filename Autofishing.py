@@ -4,10 +4,13 @@ import cv2
 import numpy as np
 import time
 import utils
-from windowcapture import WindowCapture
+from gamecapture import GameCapture
 from vision import Vision
 import traceback
 import threading
+
+
+STUCK_SECONDS = 180                        # longer than any wait for a fish seen so far
 
 
 class Autofishing:
@@ -25,7 +28,7 @@ class Autofishing:
         if winCap is not None:
             self.winCap = winCap
         else:
-            self.winCap = WindowCapture.findAndInit()
+            self.winCap = GameCapture.findAndInit()
         self.vision = Vision(winCap=self.winCap, message_queue=messageQueue)
         self.winCap.capture()  # To calculate rect
         self.pause = False
@@ -217,10 +220,11 @@ class Autofishing:
         self.addressCounters[self.winCap.baloAddr]['numCards'] += 1
 
     def handleSellOrStore(self, store):
-        frame, fishColourName, isCrown = self.vision.captureAndGetFishColour()
+        frame, fishColourName, cardColour = self.vision.captureAndGetFishColour()
 
         shouldSellFish = self.fishingVariables.get('should_sell_fish', False)
-        if shouldSellFish and (fishColourName == 'white' or fishColourName == 'green'):
+        # Selling can't be undone, so memory and the picture have to agree
+        if shouldSellFish and fishColourName in ('white', 'green') and fishColourName == cardColour:
             sell = self.vision.seeSellNowButton(frame)
 
             if sell[0]:
@@ -240,7 +244,21 @@ class Autofishing:
         else:
             self.winCap.leftClick(
                 utils.getRandomMiddle(self.rng, store[1], store[2]))
-        self.log('Here?')
+        self.ensureCardClosed()
+
+    def ensureCardClosed(self):
+        """Click store again for as long as the card stays open."""
+        for _ in range(5):
+            self.wait('slow')
+            frame = self.winCap.capture()
+            if self.vision.seeCatchCard(frame) is None:
+                return
+            store = self.vision.seeStoreButton(frame)
+            if store[0]:
+                self.log('The card is still open, storing again')
+                self.winCap.leftClick(
+                    utils.getRandomMiddle(self.rng, store[1], store[2]))
+        self.log('The card would not close')
 
     def startLoopIteration(self):
         """Run a single iteration of the fishing loop. Returns False if should stop."""
@@ -252,6 +270,8 @@ class Autofishing:
 
         count = 0
         previousState = None
+        cardSince = None
+        stateSince = time.time()
 
         while True:
             if self.pause:
@@ -331,6 +351,22 @@ class Autofishing:
             frame1 = self.winCap.capture()
             if self.vision.seeFishingButton(frame1):
                 skipRetract = True
+                break
+
+            # Whatever the state says, never keep holding a catch
+            if self.vision.seeCatchCard(frame1) is None:
+                cardSince = None
+            elif cardSince is None:
+                cardSince = time.time()
+            elif time.time() - cardSince > 4:
+                self.log('Still holding the catch, storing it')
+                skipRetract = True
+                break
+
+            if state != previousState:
+                stateSince = time.time()
+            elif time.time() - stateSince > STUCK_SECONDS:
+                self.log(f'Nothing happened for {STUCK_SECONDS} s, starting over')
                 break
 
             if count % 10 == 0:

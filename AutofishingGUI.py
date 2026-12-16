@@ -10,7 +10,7 @@ import sys
 import os
 from Autofishing import Autofishing
 from ProcessManager import ProcessManager
-from windowcapture import WindowCapture
+from gamecapture import GameCapture
 from updater import AutoUpdater
 
 
@@ -36,7 +36,7 @@ class AutofishingProcess(Process):
             self.messageQueue.put(
                 f"Initializing Autofishing for {self.windowName}...\n")
 
-            winCap = WindowCapture(
+            winCap = GameCapture(
                 self.windowName,
                 self.processId,
                 messageQueue=self.messageQueue,

@@ -11,7 +11,6 @@ from ProcessManager import ProcessManager
 import math
 import time
 import threading
-import constants as cs
 
 _capture_lock = threading.Lock()
 
@@ -243,9 +242,6 @@ class WindowCapture:
         # print(self.w)
 
         # frame = self.frame.matrix.copy()
-        # frame = cv2.circle(frame, self.pointAtResized(
-        #     self.frame, cs.CAUGHT_FISH_COLOUR_COORDS), 4, (0, 0, 255), 1)
-        # print(self.colourAt(self.frame, cs.CAUGHT_FISH_COLOUR_COORDS))
 
         # cv2.imshow('Test', frame)
         # cv2.setMouseCallback('Test', click_event, frame)
@@ -354,7 +350,7 @@ class WindowCapture:
         return (int(x), int(y))
 
     @staticmethod
-    def findAndInit(messageQueue=None):
+    def findAndInit(messageQueue=None, captureClass=None):
         processManager = ProcessManager()
 
         if messageQueue:
@@ -406,4 +402,4 @@ class WindowCapture:
         windowName = processManager.windows[index]['name']
         headlessPID = processManager.headlessProcesses[index]['pid']
 
-        return WindowCapture(windowName, headlessPID, messageQueue=messageQueue)
+        return (captureClass or WindowCapture)(windowName, headlessPID, messageQueue=messageQueue)

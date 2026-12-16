@@ -1,9 +1,10 @@
 import utils
 import constants as cs
+import os
 import time
 import cv2
-from datetime import datetime, timezone
 import numpy as np
+from gamecapture import GRADE_NAMES
 
 
 class Vision:
@@ -180,53 +181,42 @@ class Vision:
 
         return False, None, None
 
+    def seeCatchCard(self, frame):
+        """The card showing what we caught: (kind, colour) or None. Expects the 960x540 game picture.
+
+        kind is 'fish' (has a size) or 'item' (junk, card packs). The colour is the one most of the
+        circle's rim has, so the fish covering part of it or a slightly different shade doesn't matter.
+        """
+        img = frame.getColour().astype(int)
+        if (img[40:490, 600:940].min(2) > 245).mean() < .3:
+            return None
+        ys, xs = np.mgrid[0:540, 0:960]
+        best = None
+        for kind, cy, r in (('fish', 155, 47), ('item', 193, 61)):
+            dist = np.hypot(xs - 770, ys - cy)
+            rim = img[(dist > r * .80) & (dist < r * .94)]
+            around = img[(dist > r * 1.08) & (dist < r * 1.16)]
+            edge = (around.min(1) > 240).mean() - (rim.min(1) > 240).mean()
+            for name, bgr in cs.CARD_COLOURS.items():
+                score = (np.abs(rim - bgr).max(1) < 14).mean() * edge
+                if best is None or score > best[0]:
+                    best = (score, kind, name)
+        return best[1], best[2] if best[0] > .2 else None
+
     def captureAndGetFishColour(self):
-        fishColourName = None
-        lastFrame = None
-        isCrown = False
-        lastColourAsKey = None
-        lastCrownedColourAsKey = None
+        """What we caught: (frame, colour from the game's own list, colour seen on the card)."""
+        frame = self.winCap.capture()
+        card = self.seeCatchCard(frame)
+        seen = card[1] if card else None
+        itemId, size = self.winCap.getCaughtItem()
+        grade = self.winCap.grades.get(itemId)
+        known = GRADE_NAMES.get(grade)
+        self.log(f"caught: id {itemId}, {size} cm, grade {grade} ({known}), card colour: {seen}")
 
-        for i in range(3):
-            frame = self.winCap.capture()
-            colour = self.winCap.colourAt(
-                frame, cs.CAUGHT_FISH_COLOUR_COORDS)
-            colourAsKey = f"{colour[0]}, {colour[1]}, {colour[2]}"
+        if card and card[0] == 'fish' and known != seen:
+            os.makedirs('data2', exist_ok=True)
+            name = f"data2/{int(time.time())}-{itemId}-{known}-{seen}.png"
+            cv2.imwrite(name, frame.matrix)
+            self.log(f"memory and card disagree, picture saved to {name}")
 
-            crownedColour = self.winCap.colourAt(
-                frame, cs.CAUGHT_FISH_CROWN_COORDS)
-            crownedColourAsKey = f"{crownedColour[0]}, {crownedColour[1]}, {crownedColour[2]}"
-
-            if colourAsKey in cs.FISH_COLOURS:
-                fishColourName = cs.FISH_COLOURS[colourAsKey]
-
-            if crownedColourAsKey in cs.CROWN_COLOURS:
-                isCrown = True
-
-            lastCrownedColourAsKey = crownedColourAsKey
-            lastColourAsKey = colourAsKey
-            lastFrame = frame
-
-            if fishColourName is not None:
-                break
-
-            time.sleep(0.1)
-
-        shouldLog = self.rng.integers(low=0, high=100, size=1)[0] < 1
-        self.log(f"colour: {colour}, lastColourAsKey: {lastColourAsKey}, lastCrownedColourAsKey: {lastCrownedColourAsKey}, fishColourName: {fishColourName}, isCrown: {isCrown}")
-        if shouldLog or fishColourName is None:
-            matrix = lastFrame.matrix.copy()
-            matrix = cv2.circle(matrix, self.winCap.pointAtResized(
-                lastFrame, cs.CAUGHT_FISH_COLOUR_COORDS), 3, (0, 0, 255), 1)
-            matrix = cv2.circle(matrix, self.winCap.pointAtResized(
-                lastFrame, cs.CAUGHT_FISH_CROWN_COORDS), 3, (0, 0, 255), 1)
-            cv2.imwrite(
-                f"data2/{int(datetime.now(timezone.utc).timestamp())}.png", matrix)
-            with open(f"data2/{int(datetime.now(timezone.utc).timestamp())}.txt", "w") as f:
-                f.write(f"colour: {colour}\n")
-                f.write(f"lastColourAsKey: {lastColourAsKey}\n")
-                f.write(f"lastCrownColourAsKey: {lastCrownedColourAsKey}\n")
-                f.write(f"fishColourName: {fishColourName}\n")
-                f.write(f"isCrown: {isCrown}\n")
-
-        return lastFrame, fishColourName, isCrown
+        return frame, known, seen
