@@ -87,7 +87,7 @@ class Autofishing:
         resultDiffTotal = diffTotal > 21
 
         self.log(
-            f'diff, percentage, percentageNegative, result, resultNegative, resultDiffTotal: {diff}, {percentage}, {percentageNegative}, {result}, {resultNegative}, {resultDiffTotal}')
+            f'percentage, percentageNegative, diffTotal, result, resultNegative, resultDiffTotal: {percentage}, {percentageNegative}, {diffTotal}, {result}, {resultNegative}, {resultDiffTotal}')
 
         return result or resultNegative or resultDiffTotal
 

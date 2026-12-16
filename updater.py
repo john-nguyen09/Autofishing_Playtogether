@@ -234,9 +234,10 @@ if __name__ == "__main__":
 """)
         return script_path
 
-    def prompt_for_update(self, parent=None):
+    def prompt_for_update(self, parent=None, update_info=None):
         """Shows a dialog asking if the user wants to update"""
-        update_info = self.check_for_updates()
+        if update_info is None:
+            update_info = self.check_for_updates()
 
         if not update_info.get("available", False):
             return False
@@ -337,68 +338,85 @@ if __name__ == "__main__":
         else:
             dialog.eval('tk::PlaceWindow . center')
 
-        # Update function
+        # Update function. This is called from the background download
+        # thread, so the actual widget updates are marshaled onto the main
+        # thread via dialog.after() - Tkinter widgets are not thread-safe.
         def update_progress(percent, message):
-            progress.set(percent)
-            status_label.config(text=message)
-            dialog.update()
+            def apply():
+                progress.set(percent)
+                status_label.config(text=message)
+                if percent >= 100:
+                    # Wait a bit before closing
+                    dialog.after(1000, dialog.destroy)
 
-            if percent >= 100:
-                # Wait a bit before closing
-                dialog.after(1000, dialog.destroy)
+            dialog.after(0, apply)
 
         return dialog, update_progress
 
-    def update_if_available(self, parent=None):
+    def update_if_available(self, parent=None, update_info=None):
         """Check for updates and install if available and approved by user"""
-        if self.prompt_for_update(parent):
-            # Get update info again to get download URL
+        if update_info is None:
             update_info = self.check_for_updates()
-            if update_info.get("available", False):
-                # Show progress dialog
-                progress_dialog, progress_callback = self.show_progress_dialog(
-                    parent)
 
-                # Start the update process
-                def do_update():
-                    success = self.download_update(
-                        update_info["download_url"],
-                        progress_callback
-                    )
+        if not update_info.get("available", False):
+            return False
 
-                    if success:
-                        # Create the updater script
-                        updater_script = self._create_updater_script()
+        if not self.prompt_for_update(parent, update_info=update_info):
+            return False
 
-                        progress_callback(90, "Update ready to install...")
-                        time.sleep(1)
-                        progress_callback(100, "Finishing update...")
+        # Show progress dialog
+        progress_dialog, progress_callback = self.show_progress_dialog(
+            parent)
 
-                        messagebox.showinfo(
-                            "Update Ready",
-                            "The update has been downloaded and will be installed when the application restarts. "
-                            "The application will now close and restart automatically."
-                        )
+        # do_update runs on a background thread so the download doesn't
+        # block the UI. Any Tkinter calls it needs (messagebox, destroying
+        # the dialog) are marshaled onto the main thread via parent.after(),
+        # since Tkinter widgets are not thread-safe.
+        def do_update():
+            success = self.download_update(
+                update_info["download_url"],
+                progress_callback
+            )
 
-                        # Launch the updater script
-                        self.launch_updater_and_exit(updater_script)
-                    else:
-                        progress_dialog.destroy()
-                        messagebox.showerror(
-                            "Update Failed",
-                            "There was an error downloading the update. "
-                            "Please try again later."
-                        )
+            def finish_success():
+                # Create the updater script
+                updater_script = self._create_updater_script()
 
-                # Run update in a separate thread to not block the UI
-                import threading
-                update_thread = threading.Thread(target=do_update)
-                update_thread.daemon = True
-                update_thread.start()
+                messagebox.showinfo(
+                    "Update Ready",
+                    "The update has been downloaded and will be installed when the application restarts. "
+                    "The application will now close and restart automatically."
+                )
 
-                return True
+                # Launch the updater script
+                self.launch_updater_and_exit(updater_script)
 
-        return False
+            def finish_failure():
+                progress_dialog.destroy()
+                messagebox.showerror(
+                    "Update Failed",
+                    "There was an error downloading the update. "
+                    "Please try again later."
+                )
+
+            if success:
+                progress_callback(90, "Update ready to install...")
+                time.sleep(1)
+                progress_callback(100, "Finishing update...")
+            finish = finish_success if success else finish_failure
+
+            if parent:
+                parent.after(0, finish)
+            else:
+                finish()
+
+        # Run update in a separate thread to not block the UI
+        import threading
+        update_thread = threading.Thread(target=do_update)
+        update_thread.daemon = True
+        update_thread.start()
+
+        return True
 
     def launch_updater_and_exit(self, updater_script):
         """Launch the updater script and exit the current application"""

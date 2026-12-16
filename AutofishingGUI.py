@@ -12,7 +12,6 @@ from Autofishing import Autofishing
 from ProcessManager import ProcessManager
 from windowcapture import WindowCapture
 from updater import AutoUpdater
-import time
 
 
 class AutofishingProcess(Process):
@@ -30,7 +29,6 @@ class AutofishingProcess(Process):
         self.stopEvent = stopEvent
         self.fishingVariables = fishingVariables or {}
         self.daemon = True
-        self.threadStarted = False
 
     def run(self):
         try:
@@ -52,7 +50,6 @@ class AutofishingProcess(Process):
             if not self.stopEvent.is_set():
                 self.messageQueue.put(
                     f"Starting autofishing on {self.windowName}...\n")
-                self.threadStarted = True
                 bot.startLoop(self.stopEvent)
             else:
                 self.messageQueue.put(
@@ -66,13 +63,20 @@ class AutofishingProcess(Process):
             except SystemExit:
                 os._exit(130)
         finally:
-            self.threadStarted = False
             self.messageQueue.put(
                 f"Fishing process terminated for {self.windowName}\n")
 
 
 class AutofishingGUI:
     """Main GUI class for Autofishing control."""
+
+    # How long to wait after signalling a stop before force-terminating
+    # a process that hasn't exited on its own.
+    STOP_GRACE_PERIOD_MS = 5000
+    # Cap on log widget size and per-tick queue drain, to keep the GUI
+    # responsive when the fishing process logs heavily.
+    MAX_LOG_LINES = 500
+    MAX_LOG_MESSAGES_PER_TICK = 200
 
     def __init__(self, root):
         self.root = root
@@ -187,13 +191,23 @@ class AutofishingGUI:
         self.status_var.set("Checking for updates...")
         self.root.update_idletasks()
 
-        # Run update check in a separate thread to not block UI
+        # Only the network check runs on the background thread. Tkinter
+        # widgets (including the update/progress dialogs) are not
+        # thread-safe, so the actual prompt is marshaled back to the main
+        # thread via root.after().
         def check_update_thread():
-            update_available = self.updater.update_if_available(self.root)
-            if not update_available:
-                self.status_var.set("Ready - No updates available")
+            update_info = self.updater.check_for_updates()
+            self.root.after(
+                0, lambda: self._handle_update_check_result(update_info))
 
         threading.Thread(target=check_update_thread, daemon=True).start()
+
+    def _handle_update_check_result(self, update_info):
+        """Runs on the main thread; shows the update dialog if available."""
+        update_available = self.updater.update_if_available(
+            self.root, update_info=update_info)
+        if not update_available:
+            self.status_var.set("Ready - No updates available")
 
     def refresh_windows(self):
         # Reinitialize process manager to get updated window list
@@ -366,18 +380,27 @@ class AutofishingGUI:
         window_name = window_info['name']
 
         if window_name in self.fishing_processes and self.fishing_processes[window_name].is_alive():
-            worker = self.fishing_processes[window_name]
-
             self.stop_events[window_name].set()
-            if not worker.threadStarted:
-                self.message_queues[window_name].put(
-                    f"Terminating process: {window_name}\n")
-
-            # Don't wait for it to finish here to avoid blocking GUI
-            # The process should terminate on its own
             self.message_queues[window_name].put(
                 f"Stopping fishing for {window_name}...\n")
             self.update_button_state(window_name)
+
+            # Give the process a chance to exit gracefully (it unblocks on
+            # the stop event and returns on its own). Force-terminate it
+            # only if it's still alive after the grace period, e.g. because
+            # it's stuck in initialization before the stop event is checked.
+            self.root.after(
+                self.STOP_GRACE_PERIOD_MS,
+                lambda wn=window_name: self._force_terminate_if_alive(wn))
+
+    def _force_terminate_if_alive(self, window_name):
+        """Force-kill a fishing process that didn't exit gracefully in time."""
+        process = self.fishing_processes.get(window_name)
+        if process is not None and process.is_alive():
+            msg_queue = self.message_queues.get(window_name)
+            if msg_queue:
+                msg_queue.put(f"Terminating process: {window_name}\n")
+            process.terminate()
 
     def lock_address(self):
         """Lock the address for the selected window"""
@@ -392,44 +415,55 @@ class AutofishingGUI:
                 "command": "GET_BALO_ADDRESS"
             })
 
+    def _append_log(self, log_widget, text):
+        """Insert text into a log widget and trim it to MAX_LOG_LINES."""
+        log_widget.insert(tk.END, text)
+
+        line_count = int(log_widget.index('end-1c').split('.')[0])
+        if line_count > self.MAX_LOG_LINES:
+            log_widget.delete('1.0', f'{line_count - self.MAX_LOG_LINES}.0')
+
+        log_widget.see(tk.END)
+
     def check_messages(self):
         """Check message queues and update log widgets."""
         for window_name, msg_queue in list(self.message_queues.items()):
             # Get the log widget for this window
             log_widget = self.log_widgets.get(window_name)
+            process_terminated = False
 
             if log_widget:
-                # Process all waiting messages
+                # Drain a bounded number of messages per tick so a flood of
+                # log messages can't stall the GUI for an unbounded time.
+                batch = []
                 try:
-                    while True:  # Process all available messages
+                    for _ in range(self.MAX_LOG_MESSAGES_PER_TICK):
                         try:
                             message = msg_queue.get_nowait()
-
-                            if 'Fishing process terminated' in message:
-                                self.root.after(
-                                    3000, lambda: self.update_button_state(window_name))
-                            elif message.startswith('Terminating process:'):
-                                worker = self.fishing_processes[window_name]
-                                worker.terminate()
-                                time.sleep(0.1)
-                                if not worker.is_alive():
-                                    worker.join(timeout=1.0)
-
-                            log_widget.insert(tk.END, message)
-                            log_widget.see(tk.END)  # Auto-scroll to the end
                         except queue.Empty:
                             break
+
+                        if 'Fishing process terminated' in message:
+                            process_terminated = True
+
+                        batch.append(message)
                 except Exception as e:
                     print(f"Error processing message queue: {e}")
+
+                if batch:
+                    self._append_log(log_widget, ''.join(batch))
+
+                if process_terminated:
+                    self.root.after(
+                        3000, lambda wn=window_name: self.update_button_state(wn))
 
             if (window_name in self.fishing_processes and
                 not self.fishing_processes[window_name].is_alive() and
                     not self.stop_events[window_name].is_set()):
                 # Process died unexpectedly
                 if log_widget:
-                    log_widget.insert(
-                        tk.END, f"Process for {window_name} has terminated unexpectedly.\n")
-                    log_widget.see(tk.END)
+                    self._append_log(
+                        log_widget, f"Process for {window_name} has terminated unexpectedly.\n")
                 self.stop_events[window_name].set()  # Mark as stopped
                 self.update_button_state(window_name)
 
@@ -444,8 +478,11 @@ class AutofishingGUI:
 
             if command == "BALO_ADDRESS":
                 self.fishing_variables[window_name]["locked_address"] = payload['data']
-                self.locked_address_label.config(
-                    text=f"Địa chỉ: {payload['data']}")
+                # This runs on a background thread; Tkinter widgets must
+                # only be touched from the main thread, so marshal via after().
+                self.root.after(
+                    0, lambda addr=payload['data']: self.locked_address_label.config(
+                        text=f"Địa chỉ: {addr}"))
 
     def on_closing(self):
         """Handle window closing event."""

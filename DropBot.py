@@ -66,7 +66,9 @@ class WindowThread(Thread):
 
     def wait(self, duration):
         sleep_time = self.waitFuncs[duration]() / 1000.0
-        time.sleep(sleep_time)
+        end = time.time() + sleep_time
+        while self.isRunning and time.time() < end:
+            time.sleep(0.02)
 
 
 class Autokey:
@@ -156,9 +158,8 @@ class Autokey:
                 winObj['thread'] = WindowThread(window, winObj)
                 winObj['thread'].start()
         else:
-            if winObj['thread'] is not None and winObj['thread'].is_alive():
-                winObj['thread'].stop()
-                winObj['thread'].join()
+            if winObj['thread'] is not None:
+                winObj['thread'].stop()  # signal only — no join, GUI never blocks
                 winObj['thread'] = None
 
     def cleanup(self):
