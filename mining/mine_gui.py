@@ -114,7 +114,7 @@ class App:
     def work(self, index, limit, no_repair):
         try:
             self.emu = am.Emulator(index)
-            self.miner = am.Miner(self.emu, argparse.Namespace(max_rewards=limit, dry_run=False, digs_per_spot=6,
+            self.miner = am.Miner(self.emu, argparse.Namespace(max_rewards=limit, dry_run=False, max_digs=100,
                                                                    no_repair=no_repair))
             self.miner.run()
             am.log("finished")

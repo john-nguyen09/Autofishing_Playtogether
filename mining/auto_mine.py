@@ -159,6 +159,7 @@ def scene_moved(a, b):
 class Miner:
     def __init__(self, emu, args):
         self.e, self.a = emu, args
+        self.rng = np.random.default_rng()
         self.patch = cv2.imread(os.path.join(ASSETS, "map_patch.png"))   # static piece of the map east of the area
         self.face = (0., 1.)               # screen direction we face
         self.speed = 24.                   # map px per second, calibrated
@@ -426,20 +427,24 @@ class Miner:
         return True
 
     def dig(self):
-        """Dig until the reward card shows up.
+        """Dig for as long as the signal stays red; rare items can take many digs.
 
-        Returns the number of digs, 0 if nothing ever appeared, or -1 if the "no signal" bubble says
-        this is the wrong spot.
+        The signal holds steady between digs and drops the moment the treasure is out, just before the
+        reward card. Returns the number of digs, 0 if it was still red after max_digs, -1 if a speech
+        bubble says this is the wrong spot, or None if the signal went away without a reward.
         """
         end = time.time() + 7              # let a bubble from an earlier dig fade first
         while self.bubble_visible(self.e.shot()) and time.time() < end:
             time.sleep(.3)
-        n = 0
-        while n < self.a.digs_per_spot:
-            self.e.tap(DIG_BTN)
-            n += 1
-            self.state["digs"] += 1
-            end = time.time() + 2.4
+        n, gone = 0, None                  # gone: since when the signal isn't red any more
+        while n < self.a.max_digs or gone:
+            if not gone:
+                self.e.tap(DIG_BTN)
+                n += 1
+                self.state["digs"] += 1
+                if n % 10 == 0:
+                    log("  %d digs and still red, carrying on" % n)
+            end = time.time() + self.rng.integers(low=1300, high=1900, size=1)[0] / 1000.0
             while time.time() < end:
                 f = self.e.shot()
                 if self.card_visible(f):
@@ -451,6 +456,12 @@ class Miner:
                     break
                 if self.bubble_visible(f):
                     return -1
+                if self.level() == "R":
+                    gone = None
+                elif not gone:
+                    gone = time.time()
+                elif time.time() - gone > 6:
+                    return None
         return 0
 
     def collect(self):
@@ -504,7 +515,7 @@ class Miner:
                     log("Red spot found (dry run, not digging).")
                     return
                 n = self.dig()
-                if n < 0:
+                if n == -1:
                     log("  'no signal' bubble: wrong spot, searching on")
                     self.p[np.hypot(self.gx - q[0], self.gy - q[1]) < R_RED] *= .02
                     self.p /= self.p.sum()
@@ -530,9 +541,11 @@ class Miner:
                     digs += 1; fails = 0
                     self.state["rewards"] = digs
                     log("*** reward #%d after %d dig(s) (%.1f min, %.0f s each)" % (digs, n, (time.time() - t0) / 60, (time.time() - t0) / digs))
+                elif n is None:
+                    log("  the signal went away without a reward (somebody else got it?), moving on")
                 else:
                     fails += 1
-                    log("  no reward after %d digs, moving on" % self.a.digs_per_spot)
+                    log("  no reward after %d digs, moving on" % self.a.max_digs)
                     if fails >= 3:
                         raise Stop("No reward at 3 spots in a row: shovel used up or backpack full?")
                 c = "."                    # the spot is spent: look elsewhere
@@ -575,7 +588,7 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--index", type=int, default=2, help="LDPlayer index (LDPlayer-2 = 2)")
     ap.add_argument("--max-rewards", type=int, default=0, help="stop after this many rewards (0 = no limit)")
-    ap.add_argument("--digs-per-spot", type=int, default=6, help="give up on a spot after this many digs")
+    ap.add_argument("--max-digs", type=int, default=100, help="give up on a spot that is still red after this many digs")
     ap.add_argument("--no-repair", action="store_true", help="stop when the shovel breaks instead of paying 4000 cash")
     ap.add_argument("--dry-run", action="store_true", help="stop at the first red spot without digging")
     args = ap.parse_args()
