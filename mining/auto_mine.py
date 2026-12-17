@@ -815,12 +815,50 @@ class Miner:
         h, w = self.pickup.shape[:2]
         return (300 + at[0] + w // 2, 20 + at[1] + h // 2) if score > .8 else None
 
+    def pick_up(self, hand):
+        """A giant treasure is out: tap the hand above it until we have it. True once it's ours.
+
+        They are very rare, so if it doesn't work this stops right there instead of walking away from it.
+        """
+        log("  GIANT TREASURE, tapping the pick-up hand")
+        self.log.event("giant")
+        end, tapped, gone, shown = time.time() + 30, 0, None, 0
+        while time.time() < end:
+            f = self.e.shot()
+            hand = self.pickup_icon(f)
+            if time.time() - shown > 1:    # nobody has seen yet what comes next: keep pictures of it
+                shown = time.time()
+                self.log.event("giant-after", lead_up=False)
+            if self.card_visible(f):
+                self.collect()
+                return True
+            if hand:
+                gone = None
+                if time.time() - tapped > 1.5:
+                    self.e.tap(hand)
+                    tapped = time.time()
+            elif not self.hud_visible(f):
+                time.sleep(1)              # the reward screen, without a card first, unless it was just a flash
+                f = self.e.shot()
+                if not self.card_visible(f) and not self.hud_visible(f):
+                    self.collect()
+                    return True
+            else:
+                gone = gone or time.time()
+                if time.time() - gone > 8:
+                    log("  the hand is gone but no reward came (somebody else got it?)")
+                    self.log.event("giant-gone")
+                    return False
+            time.sleep(.1)
+        self.log.event("giant-stopped")
+        raise Stop("Giant treasure: tapping the hand doesn't pick it up. Please pick it up yourself, then start again")
+
     def dig(self):
         """Dig for as long as the signal stays red; rare items can take many digs.
 
         The signal holds steady between digs and drops the moment the treasure is out, a second or two
-        before the reward card. If no card comes, it digs a few more times (and taps the pick-up hand if
-        a giant treasure shows one). Returns the number of digs, 0 if it was still red after max_digs,
+        before the reward card. If no card comes, it digs a few more times. A giant treasure has to be picked
+        up instead (see pick_up), and digging again makes the game say it's the wrong spot. Returns the number of digs, 0 if it was still red after max_digs,
         -1 if a speech bubble says this is the wrong spot, or None if the signal went away without a reward.
         """
         end = time.time() + 7              # let a bubble from an earlier dig fade first
@@ -830,16 +868,17 @@ class Miner:
         lost = None                        # since when the signal isn't red any more
         while n < self.a.max_digs or lost:
             if lost and time.time() - lost > 3 * (extra + 1):
+                if not self.hud_visible(self.e.shot()):    # a reward screen without a card (picked up by hand)
+                    self.collect()
+                    return n
                 if extra >= 4:
                     return None
-                hand = self.pickup_icon(self.e.shot()) if extra else None
-                self.log.event("extra-%s" % ("hand" if hand else "dig"), lead_up=False)
-                log("  no card yet, %s" % ("tapping the pick-up hand" if hand else "digging once more"))
-                self.e.tap(hand or DIG_BTN)
+                self.log.event("extra-dig", lead_up=False)
+                log("  no card yet, digging once more")
+                self.e.tap(DIG_BTN)
                 extra += 1
-                if not hand:
-                    n += 1
-                    self.state["digs"] += 1
+                n += 1
+                self.state["digs"] += 1
             elif not lost:
                 self.e.tap(DIG_BTN)
                 n += 1
@@ -852,6 +891,9 @@ class Miner:
                 if self.card_visible(f):
                     self.collect()
                     return n
+                hand = self.pickup_icon(f)
+                if hand:                   # before anything else: a bubble doesn't matter now
+                    return n if self.pick_up(hand) else None
                 if self.repair_if_asked(f):
                     n -= 1                 # that tap opened the dialog, it wasn't a dig
                     self.state["digs"] -= 1
