@@ -17,16 +17,14 @@ import win32con
 import win32gui
 import win32process
 
-from mining.ring_memory import RingMemory
+from fishing_memory import FishingMemory
 from windowcapture import WindowCapture
 
 GAME_W, GAME_H = 960, 540
 # The sprites were cut from a 1247 px wide window, where the game itself was 1208 px wide
 SPRITE_RATIO = GAME_W / 1208
 
-# Offsets from the start of our character's fishing object. The dig signal object (which exists with the
-# rod out too) sits right behind it and is unique, so it tells our character from everybody else's.
-FISHING_BEFORE_SIGNAL = 0x4B4
+# Offsets from the start of our character's fishing object
 BALO, STATE, ITEM_ID, ITEM_SIZE = 460, 784, 828, 832
 
 GRADES_FILE = os.path.join('assets', 'fish-grades.json')
@@ -43,7 +41,7 @@ class GameCapture(WindowCapture):
         self._lock = threading.Lock()
         self._openCapture()
         self.baloAddr = None
-        self.memory = RingMemory(self.headlessPID)
+        self.memory = FishingMemory(self.headlessPID)
         self.readMemoryTilDeath()
         self.grades = self._loadGrades()
 
@@ -111,12 +109,12 @@ class GameCapture(WindowCapture):
         while not self.memory.find():
             self.log(f'Not found ({self.memory.matches} matches). Hold the rod, trying again...')
             time.sleep(2)
-        self.fishing = self.memory.addr - FISHING_BEFORE_SIGNAL
+        self.fishing = self.memory.addr
         self.baloAddr = self.fishing + BALO
         self.log(f'Found our character: {format(self.baloAddr, "x")}')
 
     def _readInt(self, offset):
-        if self.memory.signal() is None:    # game restarted or moved to another map
+        if not self.memory.alive():         # game restarted or moved to another map
             self.log('Our character moved in memory')
             self.readMemoryTilDeath()
         data = self.memory.read(self.fishing + offset, 4)
@@ -140,7 +138,7 @@ class GameCapture(WindowCapture):
         with open(GRADES_FILE) as f:
             grades = {int(k): v for k, v in json.load(f).items()}
         saved = len(grades)
-        kind, blocks = None, list(self.memory._blocks())
+        kind, blocks = None, list(self.memory.blocks())
         for base, size in blocks:
             data = self.memory.read(base, size)
             if data is None:
