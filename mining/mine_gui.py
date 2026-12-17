@@ -1,7 +1,8 @@
 """Window for auto_mine.py: start/stop, live stats, a map of where the treasure may be, and rewards.
 
 Standalone: uses only files in this folder, none of the fishing scripts.
-    python mine_gui.py
+    python mine_gui.py                # one tab per LDPlayer window, press Start in each
+    python mine_gui.py --start 0 1    # start mining LDPlayer and LDPlayer-1 right away
 """
 import argparse
 import base64
@@ -20,40 +21,37 @@ import auto_mine as am
 
 SIGNAL = {"R": ("RED - dig!", "#e53935"), "B": ("Blue - close", "#1e88e5"), "Y": ("Yellow - weak", "#f9a825"),
           ".": ("None", "#757575"), "X": ("Outside area", "#757575"), "-": ("-", "#757575")}
-SCALE = 2
+MAP_W, MAP_H = 294, 334
 
 
 def to_photo(img):
     return tk.PhotoImage(data=base64.b64encode(cv2.imencode(".png", img)[1].tobytes()))
 
 
-class App:
-    def __init__(self, root):
-        self.root = root
-        root.title("Auto Mining")
-        root.resizable(False, False)
+class Panel:
+    """One LDPlayer window: its own tab, miner, stats and log."""
+
+    def __init__(self, book, index, name):
+        self.book, self.index, self.name = book, index, name
         self.lines = queue.Queue()
-        am.log_listeners.append(self.lines.put)
         self.thread = self.emu = self.miner = None
         self.started = self.ended = None
         self.shown_reward = None
+        self.tab = ttk.Frame(book)
+        book.add(self.tab, text=name)
 
-        top = ttk.Frame(root, padding=8)
+        top = ttk.Frame(self.tab, padding=8)
         top.grid(row=0, column=0, columnspan=2, sticky="ew")
-        ttk.Label(top, text="Window").pack(side="left")
-        self.window = ttk.Combobox(top, width=18, state="readonly")
-        self.window.pack(side="left", padx=4)
-        ttk.Button(top, text="Refresh", command=self.refresh).pack(side="left")
+        self.button = ttk.Button(top, text="Start", command=self.toggle)
+        self.button.pack(side="left")
         ttk.Label(top, text="Stop after rewards (0 = never)").pack(side="left", padx=(12, 4))
         self.limit = ttk.Spinbox(top, from_=0, to=999, width=5)
         self.limit.set(0)
         self.limit.pack(side="left")
         self.repair = tk.BooleanVar(value=True)
-        ttk.Checkbutton(top, text="Repair shovel (4000 cash)", variable=self.repair).pack(side="left", padx=(12, 0))
-        self.button = ttk.Button(top, text="Start", command=self.toggle)
-        self.button.pack(side="left", padx=12)
+        ttk.Checkbutton(top, text="Repair shovel", variable=self.repair).pack(side="left", padx=(12, 0))
 
-        stats = ttk.LabelFrame(root, text="Stats", padding=8)
+        stats = ttk.LabelFrame(self.tab, text="Stats", padding=8)
         stats.grid(row=1, column=0, sticky="nsew", padx=8)
         self.values = {}
         for i, name in enumerate(("Status", "Signal", "Running time", "Rewards", "Rewards / hour", "Shovel uses", "Repairs",
@@ -66,38 +64,30 @@ class App:
         self.reward = tk.Label(stats, text="Last reward appears here", fg="#757575")
         self.reward.grid(row=9, column=0, columnspan=2, pady=(8, 0))
 
-        box = ttk.LabelFrame(root, text="Search map (brighter = more likely)", padding=8)
+        box = ttk.LabelFrame(self.tab, text="Search map (brighter = more likely)", padding=8)
         box.grid(row=1, column=1, sticky="nsew", padx=(0, 8))
-        x0, y0, x1, y1 = am.ZONE
-        self.org = (x0 - 12, y0 - 12)
-        self.canvas = tk.Canvas(box, width=(x1 - x0 + 25) * SCALE, height=(y1 - y0 + 25) * SCALE, bg="#222")
+        self.canvas = tk.Canvas(box, width=MAP_W, height=MAP_H, bg="#222")
         self.canvas.pack()
 
-        self.text = scrolledtext.ScrolledText(root, width=92, height=11, state="disabled", font=("Consolas", 9))
+        self.text = scrolledtext.ScrolledText(self.tab, width=92, height=11, state="disabled", font=("Consolas", 9))
         self.text.grid(row=2, column=0, columnspan=2, padx=8, pady=8)
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        self.refresh()
-        self.tick()
 
-    def refresh(self):
-        try:
-            found = am.list_instances()
-        except OSError as e:
-            self.lines.put("Can't list LDPlayer windows: %s" % e)
-            found = []
-        self.window["values"] = ["%d: %s" % x for x in found]
-        names = [i for i, _ in found]
-        if found and not self.window.get():
-            self.window.current(names.index(2) if 2 in names else 0)
+    def running(self):
+        return bool(self.thread and self.thread.is_alive())
 
     def toggle(self):
-        if self.thread and self.thread.is_alive():
-            if self.emu:
-                self.emu.cancelled = True
+        if self.running():
+            self.stop()
+        else:
+            self.start()
+
+    def stop(self):
+        if self.running() and self.emu:
+            self.emu.cancelled = True
             self.values["Status"]["text"] = "Stopping..."
-            return
-        if not self.window.get():
-            self.lines.put("No running LDPlayer window selected")
+
+    def start(self):
+        if self.running():
             return
         try:
             limit = max(0, int(self.limit.get()))
@@ -107,11 +97,11 @@ class App:
         self.emu = self.miner = None
         self.started, self.ended = time.time(), None
         self.values["Status"]["text"] = "Running"
-        self.thread = threading.Thread(target=self.work, args=(int(self.window.get().split(":")[0]), limit,
-                                                                  not self.repair.get()), daemon=True)
+        self.thread = threading.Thread(target=self.work, args=(self.index, limit, not self.repair.get()), daemon=True)
         self.thread.start()
 
     def work(self, index, limit, no_repair):
+        am.log_listeners().append(self.lines.put)
         try:
             self.emu = am.Emulator(index)
             self.miner = am.Miner(self.emu, argparse.Namespace(max_rewards=limit, dry_run=False, max_digs=100,
@@ -137,13 +127,17 @@ class App:
             self.text.delete("1.0", "end-1000l")
             self.text["state"] = "disabled"
             self.text.see("end")
-        running = bool(self.thread and self.thread.is_alive())
+        running = self.running()
         self.button["text"] = "Stop" if running else "Start"
         if self.started and not running:
             self.values["Status"]["text"] = "Stopped"
-        if self.miner:
+        title = self.name                  # state of every window at a glance
+        if self.started:
+            title += " - %s, %d rewards" % ("running" if running else "STOPPED", self.miner.state["rewards"] if self.miner else 0)
+        if self.book.tab(self.tab, "text") != title:
+            self.book.tab(self.tab, text=title)
+        if self.miner and self.book.select() == str(self.tab):
             self.show(self.miner)
-        self.root.after(300, self.tick)
 
     def show(self, m):
         s = m.state
@@ -164,27 +158,80 @@ class App:
                 self.reward.config(image=self.reward_img)
                 self.shown_reward = s["last_reward"]
 
-        p = m.p
+        p, zone = m.p, m.zone
+        if p.shape != m.gx.shape:          # just found out which area it is
+            return
+        scale = min(MAP_W / p.shape[1], MAP_H / p.shape[0])
         heat = cv2.applyColorMap((255 * p / p.max()).astype(np.uint8), cv2.COLORMAP_INFERNO)
-        self.map_img = to_photo(cv2.resize(heat, None, fx=SCALE, fy=SCALE, interpolation=cv2.INTER_NEAREST))
+        self.map_img = to_photo(cv2.resize(heat, None, fx=scale, fy=scale, interpolation=cv2.INTER_NEAREST))
         c = self.canvas
         c.delete("all")
         c.create_image(0, 0, image=self.map_img, anchor="nw")
-        at = lambda x, y: ((x - self.org[0]) * SCALE, (y - self.org[1]) * SCALE)
-        c.create_rectangle(*at(*am.ZONE[:2]), *at(*am.ZONE[2:]), outline="#888")
+        at = lambda x, y: ((x - zone[0] + 12) * scale, (y - zone[1] + 12) * scale)
+        c.create_rectangle(*at(*zone[:2]), *at(*zone[2:]), outline="#888")
         if m.pos is not None:
             x, y = at(*m.pos)
             c.create_oval(x - 5, y - 5, x + 5, y + 5, fill=colour, outline="white", width=2)
 
+
+class App:
+    def __init__(self, root, start=()):
+        self.root, self.panels = root, {}
+        root.title("Auto Mining")
+        root.resizable(False, False)
+        top = ttk.Frame(root, padding=(8, 8, 8, 0))
+        top.pack(fill="x")
+        ttk.Button(top, text="Find windows", command=self.refresh).pack(side="left")
+        ttk.Button(top, text="Stop all", command=self.stop_all).pack(side="left", padx=8)
+        self.note = ttk.Label(top)
+        self.note.pack(side="left")
+        self.book = ttk.Notebook(root)
+        self.book.pack(padx=8, pady=8)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        self.refresh()
+        for i in start:
+            if i in self.panels:
+                self.panels[i].start()
+        started = [p for i, p in self.panels.items() if i in start]
+        if started:
+            self.book.select(started[0].tab)
+        self.tick()
+
+    def refresh(self):
+        """One tab per running LDPlayer window. Tabs of closed windows go, unless they are still mining."""
+        try:
+            found = dict(am.list_instances())
+        except OSError as e:
+            self.note["text"] = "Can't list LDPlayer windows: %s" % e
+            return
+        for i in [i for i, p in self.panels.items() if i not in found and not p.running()]:
+            self.panels.pop(i).tab.destroy()
+        for i, name in found.items():
+            if i not in self.panels:
+                self.panels[i] = Panel(self.book, i, name)
+        self.note["text"] = "" if self.panels else "No running LDPlayer window found"
+
+    def stop_all(self):
+        for p in self.panels.values():
+            p.stop()
+
+    def tick(self):
+        for p in self.panels.values():
+            p.tick()
+        self.root.after(300, self.tick)
+
     def close(self):
-        if self.emu:
-            self.emu.cancelled = True
-        if self.thread:
-            self.thread.join(3)            # let it release the joystick
+        self.stop_all()
+        for p in self.panels.values():
+            if p.thread:
+                p.thread.join(3)           # let it release the joystick
         self.root.destroy()
 
 
 if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--start", type=int, nargs="+", default=[], metavar="INDEX", help="start mining these LDPlayer windows")
+    args = ap.parse_args()
     root = tk.Tk()
-    App(root)
+    App(root, args.start)
     root.mainloop()

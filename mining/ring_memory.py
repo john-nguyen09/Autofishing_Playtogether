@@ -31,7 +31,7 @@ k32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_uint64, ctypes.c_void_p, c
 
 class RingMemory:
     def __init__(self, pid):
-        self.addr = self.head = None
+        self.heads = {}                    # address -> first 8 bytes, to notice when it is gone
         self.matches = 0
         self.handle = k32.OpenProcess(0x0410, False, pid)      # query + read, never write
 
@@ -64,7 +64,7 @@ class RingMemory:
         return np.flatnonzero(ok) + pre
 
     def find(self, keep_going=lambda: None):
-        self.addr = None
+        self.heads = {}
         if not self.handle:
             return False
         found = []
@@ -74,22 +74,31 @@ class RingMemory:
             if d is not None:
                 found += [base + int(i) * 8 for i in self._matches(d[:size // 8 * 8].view(np.uint64))]
         self.matches = len(found)
-        if len(found) != 1:                # none, or ambiguous: don't guess
+        if not 1 <= len(found) <= 4:
             return False
-        self.addr = found[0]
-        self.head = self.read(self.addr, 8).tobytes()
-        return True
+        # sometimes there is an idle look-alike that always says 0: watch them all until one has a signal
+        self.heads = {a: self.read(a, 8) for a in found}
+        self.heads = {a: h.tobytes() for a, h in self.heads.items() if h is not None}
+        return bool(self.heads)
 
     def signal(self):
         """0-3, or None once the object is gone (game restarted, shovel changed...)."""
-        d = self.read(self.addr, VALUE + 4) if self.addr else None
-        if d is None or d[:8].tobytes() != self.head:
-            self.addr = None
+        seen = {}
+        for a, head in self.heads.items():
+            d = self.read(a, VALUE + 4)
+            if d is not None and d[:8].tobytes() == head:
+                v = int(d[VALUE:].view(np.int32)[0])
+                if 0 <= v <= 3:
+                    seen[a] = v
+        if not seen:
+            self.heads = {}
             return None
-        v = int(d[VALUE:].view(np.int32)[0])
-        return v if 0 <= v <= 3 else None
+        best = max(seen, key=seen.get)
+        if seen[best] and len(self.heads) > 1:     # this is the one
+            self.heads = {best: self.heads[best]}
+        return seen[best]
 
     def close(self):
         if self.handle:
             k32.CloseHandle(self.handle)
-            self.handle = self.addr = None
+            self.handle, self.heads = None, {}

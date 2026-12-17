@@ -10,21 +10,25 @@ Start with the shovel equipped, standing in the excavation area, no menus open.
 How it works: the pulsing ring in front of the shovel is none / yellow (weak) / blue (stronger) /
 red (dig here). Each reading limits how far away the treasure is, so the script keeps a probability
 map of the area, walks to the most promising spot, and on red keeps digging until the reward card
-appears, then opens it. Reward screenshots go to output/rewards. Positions come from the in-game
-map, which is opened briefly now and then.
+appears, then opens it. Reward screenshots go to output/rewards, and a log of each run with small
+pictures of anything unusual to output/logs (run_log.py). The in-game
+map is opened once at the start to see where we are.
 
-The signal is read from the game's memory (ring_memory.py), which crowds, pets and night can't hide.
+The signal and the character's position are read from the game's memory (ring_memory.py, pos_memory.py),
+which crowds, pets and night can't hide.
 The screen is only used for the map, the reward card, speech bubbles and the repair dialog.
 
 Screen capture uses LDPlayer's own library (ADB screenshots leak ~2.5 MB each inside LDPlayer, so don't
 go back to them); input uses window messages, so your mouse and keyboard stay free.
 """
-import argparse, ctypes, glob, math, os, subprocess, sys, time
+import argparse, ctypes, glob, math, os, subprocess, sys, threading, time
 from ctypes import wintypes as wt
 import cv2
 import numpy as np
 
+from pos_memory import PosMemory
 from ring_memory import RingMemory
+from run_log import RunLog
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ASSETS, OUT = os.path.join(HERE, "assets"), os.path.join(HERE, "output")
@@ -35,11 +39,23 @@ STICK, STICK_R = (151, 403), 60
 DIG_BTN, MAP_BTN, MAP_CLOSE = (762, 331), (915, 140), (923, 36)
 REPAIR_BTN = (480, 390)
 OPEN_BTN, CONTINUE = (771, 454), (480, 505)   # reward card "MO", then "tap to continue"
+UNIT = 6.                      # map px per unit of the game's own coordinates
+FIX_EVERY = 130                # check the map after walking this far: a walk sometimes goes short
 MAP_ME = (480, 268)            # the map is always centred on the player
 # ---- world, in map pixels relative to the dig icon (y down) ----
-ZONE = (-62, -64, 60, 78)      # x0, y0, x1, y1 we are willing to walk in
 # the cliff on the east side is one-way: this is the road back in, from just outside it
 WAY_BACK = [(98, 0), (94, -72), (120, -96), (116, -135), (205, -140), (205, -182), (140, -197), (78, -188), (74, -72), (30, -30)]
+# from the shore in the west, where the game sometimes drops us, through the gap in the rocks
+WAY_BACK_WEST = [(-98, 48), (-40, 45), (-20, 40)]
+# There are two excavation areas on the map; which one we are in is seen from the landmark on the map.
+#   zone      x0, y0, x1, y1 we are willing to walk in
+#   landmark  picture of a static piece of the map, and where its top left corner is from the dig icon
+#   icon      where the dig icon is in the game's own coordinates
+#   cliff     True if stepping off the east side means a long way back
+AREAS = {
+    1: dict(zone=(-62, -64, 60, 78), landmark=("map_patch.png", 100, -137), icon=(-61.7, -.9), cliff=True),       # west, treasures :53 to :09
+    2: dict(zone=(-75, -45, 130, 180), landmark=("map_patch_2.png", 118, -120), icon=(61.3, 14.44), cliff=False),  # east, treasures :27 to :43
+}
 # how close the treasure is at each colour, measured by criss-crossing two treasures
 R_RED, R_BLUE, R_YEL = 4.8, 11.0, 26.5
 AHEAD = -1.0                   # the reading lags slightly behind where we are
@@ -53,14 +69,21 @@ class Stop(Exception):
     pass
 
 
-log_listeners = []                         # the GUI adds itself here
+_local = threading.local()
+
+
+def log_listeners():
+    """Who gets this thread's log lines. Each window is mined on its own thread, so logs don't mix."""
+    if not hasattr(_local, "listeners"):
+        _local.listeners = []
+    return _local.listeners
 
 
 def log(*a):
     line = " ".join([time.strftime("%H:%M:%S")] + [str(x) for x in a])
     if sys.stdout:
         print(line.encode("ascii", "replace").decode(), flush=True)
-    for fn in log_listeners:
+    for fn in log_listeners():
         fn(line)
 
 
@@ -91,6 +114,7 @@ class Emulator:
         row = [l.split(",") for l in out.decode("utf8", "ignore").splitlines() if l.startswith("%d," % index)]
         if not row or row[0][3] == "0":
             raise Stop("LDPlayer index %d is not running" % index)
+        self.index = index
         self.hwnd = int(row[0][3])
         self.size = int(row[0][7]), int(row[0][8])
         self.last_shot = 0
@@ -104,6 +128,7 @@ class Emulator:
         table = ctypes.cast(ctypes.cast(self.cam, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
         self.capture = ctypes.WINFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(table[1])
         self.held = None
+        self.on_frame = None               # gets every screenshot (the run log)
         self.cancelled = False             # set from another thread to stop cleanly
         if self.shot().shape[:2] != (540, 960):
             raise Stop("Expected a 960x540 game resolution")
@@ -122,7 +147,10 @@ class Emulator:
             if buf:
                 w, h = self.size
                 a = np.ctypeslib.as_array(ctypes.cast(buf, ctypes.POINTER(ctypes.c_uint8)), (h, w, 3))
-                return a[::-1].copy()      # rows come bottom-up, already BGR
+                f = a[::-1].copy()         # rows come bottom-up, already BGR
+                if self.on_frame:
+                    self.on_frame(f)
+                return f
             time.sleep(.3)
         raise Stop("No picture from LDPlayer (was it closed?)")
 
@@ -137,6 +165,7 @@ class Emulator:
         self._post(0x202, 0, *p)
 
     def stick(self, d):
+        self.check()                       # so Stop works during any kind of walking
         x, y = STICK
         self._post(0x201, 1, x, y)
         time.sleep(.03)
@@ -156,25 +185,39 @@ def scene_moved(a, b):
     return (np.abs(a - b).max(2) > 6).mean() > .04
 
 
+def wrap(a):
+    """An angle in radians as -pi..pi."""
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
 class Miner:
     def __init__(self, emu, args):
         self.e, self.a = emu, args
         self.rng = np.random.default_rng()
-        self.patch = cv2.imread(os.path.join(ASSETS, "map_patch.png"))   # static piece of the map east of the area
+        self.landmarks = {k: cv2.imread(os.path.join(ASSETS, a["landmark"][0])) for k, a in AREAS.items()}
+        self.area = None                   # seen on the first look at the map
         self.face = (0., 1.)               # screen direction we face
         self.speed = 24.                   # map px per second, calibrated
-        gx, gy = np.meshgrid(np.arange(ZONE[0] - 12, ZONE[2] + 13, 1.), np.arange(ZONE[1] - 12, ZONE[3] + 13, 1.))
-        self.gx, self.gy = gx, gy
+        self.set_zone(AREAS[1]["zone"])
+        self.speeds = []                   # every walking speed measured; their median is steadier than one
+        self.walked = 0.                   # map px since the last look at the map
         self.pos = self.yaw = None
         self.state = {"signal": "-", "rewards": 0, "digs": 0, "wrong": 0, "repairs": 0, "tiers": {}, "last_reward": None}
         self.bubbles = [cv2.imread(p) for p in glob.glob(os.path.join(ASSETS, "bubbles", "*.png"))]
         self.broken = cv2.imread(os.path.join(ASSETS, "shovel-broken.png"))
         self.repair_title = cv2.imread(os.path.join(ASSETS, "repair-title.png"))
-        self.repair_price = cv2.imread(os.path.join(ASSETS, "repair-price.png"))
+        self.pickup = cv2.imread(os.path.join(ASSETS, "pickup-icon.png"))
         self.hud = cv2.imread(os.path.join(ASSETS, "hud_icon.png"))
         self.mem = None
+        self.where = None                  # our position in memory, once found
+        self.log = RunLog(os.path.join(OUT, "logs"), emu.index)
+        self.turned = None                 # how far off the last walk was, if a lot
         self.avoid = []                    # (x, y, until): signals we could not pin down
         self.reset()
+
+    def set_zone(self, zone):
+        self.zone = zone
+        self.gx, self.gy = np.meshgrid(np.arange(zone[0] - 12, zone[2] + 13, 1.), np.arange(zone[1] - 12, zone[3] + 13, 1.))
 
     def connect_memory(self):
         log("looking for the signal in memory (about 20 s)...")
@@ -198,14 +241,69 @@ class Miner:
         return ".YBR"[v]
 
     # ---- position -------------------------------------------------------
+    def here(self):
+        """Our position from memory, relative to the dig icon in map px, or None."""
+        p = self.where.read() if self.where else None
+        if p is None:
+            return None
+        x, z = AREAS[self.area]["icon"]
+        return np.array([(p[0] - x) * UNIT, (z - p[1]) * UNIT])
+
     def locate(self):
+        """Update our position, from memory if we can."""
+        p = self.here()
+        if p is None:
+            if self.where:
+                self.where = None
+                log("lost the position in memory")
+                self.locate_on_map()
+                self.connect_position()
+                return self.pos
+            return self.locate_on_map()
+        self.pos, self.since_fix, self.walked = p, 0, 0.
+        return self.pos
+
+    def connect_position(self):
+        """Find our position in memory: look for what the map says, then walk to see which copies follow."""
+        log("looking for the position in memory (about 20 s)...")
+        for attempt in range(2):
+            where = PosMemory(self.mem)
+            x, z = AREAS[self.area]["icon"]
+            n = where.find(x + self.pos[0] / UNIT, z - self.pos[1] / UNIT, keep_going=self.e.check)
+            if n:
+                for d in ((0, -1), (0, 1), (1, 0), (-1, 0)):
+                    seen = [where.sample()]
+                    self.e.stick(d)
+                    end = time.time() + .9
+                    while time.time() < end:
+                        time.sleep(.05)
+                        seen.append(where.sample())
+                    self.e.release()
+                    time.sleep(.3)
+                    if where.confirm(seen):
+                        self.where = where
+                        self.pos = self.here()
+                        log("found the position in memory (%d copies)" % len(where.at))
+                        return
+            log("  not found (%d candidates), looking at the map again" % n)
+            self.locate_on_map()
+        log("can't find the position in memory, using the map instead (less precise)")
+
+    def locate_on_map(self):
         """Open the map, read our position relative to the dig icon, close it."""
-        for _ in range(3):
+        far = None                         # a surprising position, only believed when seen twice
+        for _ in range(4):
             self.e.tap(MAP_BTN)
             best = None
             end = time.time() + 4
             while time.time() < end:
                 f = self.e.shot()
+                if self.card_visible(f):   # a reward we had stopped waiting for is covering the map button
+                    log("  a reward card is open, collecting it first")
+                    self.log.event("late-card")
+                    self.collect()
+                    self.reset()
+                    break
                 p = self.match_map(f)
                 if p:
                     if p == best:          # stopped moving
@@ -214,68 +312,119 @@ class Miner:
             self.e.tap(MAP_CLOSE)
             time.sleep(.7)
             if best:
-                self.pos = np.array([MAP_ME[0] - best[0], MAP_ME[1] - best[1]], float)
-                self.since_fix = 0
+                new = np.array([MAP_ME[0] - best[0], MAP_ME[1] - best[1]], float)
+                if self.pos is not None and np.hypot(*(new - self.pos)) > 100 and (
+                        far is None or np.hypot(*(new - far)) > 5):
+                    far = new
+                    continue
+                self.pos = new
+                self.since_fix, self.walked = 0, 0.
                 return self.pos
-        cv2.imwrite(os.path.join(OUT, "stopped.png"), self.e.shot())
-        raise Stop("Can't recognise the map (too far away, or a menu is open). See stopped.png")
+        raise Stop("Can't recognise the map (too far away, or a menu is open)")
 
     def match_map(self, f):
         """Screen position of the dig icon on the open map, or None if the map isn't showing."""
-        # one half can be off-screen when we are far north or south
-        for tpl, down in ((self.patch, 0), (self.patch[:125], 0), (self.patch[125:], 125)):
-            _, _, _, loc = cv2.minMaxLoc(cv2.matchTemplate(f, tpl, cv2.TM_CCOEFF_NORMED))
-            got = f[loc[1]:loc[1] + tpl.shape[0], loc[0]:loc[0] + tpl.shape[1]].astype(int)
-            if (np.abs(got - tpl).max(2) < 14).mean() > .6:     # other players' dots hide some of it
-                return loc[0] - 100, loc[1] - down + 137
+        for k in [self.area] if self.area else AREAS:
+            patch = self.landmarks[k]
+            _, dx, dy = AREAS[k]["landmark"]
+            half = patch.shape[0] // 2
+            # one half can be off-screen when we are far north or south
+            best = None
+            for tpl, down in ((patch, 0), (patch[:half], 0), (patch[half:], half)):
+                _, _, _, loc = cv2.minMaxLoc(cv2.matchTemplate(f, tpl, cv2.TM_CCOEFF_NORMED))
+                got = f[loc[1]:loc[1] + tpl.shape[0], loc[0]:loc[0] + tpl.shape[1]].astype(int)
+                fits = (np.abs(got - tpl).max(2) < 14).mean()   # other players' dots hide some of it
+                if fits > .6 and (best is None or fits > best[0] + .05):
+                    best = fits, (loc[0] - dx, loc[1] - down - dy)
+            if best:
+                if not self.area:
+                    self.area = k
+                    self.set_zone(AREAS[k]["zone"])
+                    self.reset()
+                    log("in excavation area %d" % k)
+                return best[1]
         return None
 
     def outside(self):
         x, y = self.pos
-        return x > ZONE[2] + 8 or y < ZONE[1] - 20 or y > ZONE[3] + 20 or x < ZONE[0] - 20
+        x0, y0, x1, y1 = self.zone
+        return x > x1 + (8 if AREAS[self.area]["cliff"] else 20) or y < y0 - 20 or y > y1 + 20 or x < x0 - 20
 
     def go_back(self):
         """We ended up outside the area: follow the road back in, checking the map at every corner."""
         log("outside the excavation area at (%.0f,%.0f), walking back in" % tuple(self.pos))
         start = int(np.argmin([np.hypot(*(self.pos - w)) for w in WAY_BACK[:-1]]))
-        if self.pos[0] > ZONE[2] + 8 or self.pos[1] < -80:
+        x0, y0, x1, y1 = self.zone
+        if self.area != 1:                 # no cliffs: go straight in
+            way = [(min(max(self.pos[0], x0 + 35), x1 - 35), min(max(self.pos[1], y0 + 35), y1 - 35))]
+        elif self.pos[0] > x1 + 8 or self.pos[1] < -80:
             way = WAY_BACK[start:]
+        elif self.pos[0] < -85:            # on the shore: the gap in the rocks first
+            way = WAY_BACK_WEST
         else:                              # west and south have no cliff: go straight in
             way = [(min(max(self.pos[0], -25), 40), min(max(self.pos[1], -35), 45))]
+        turned = None                      # how far off the last free walk was, in radians
         for w in way:
-            for _ in range(10):
+            stuck = 0
+            for _ in range(30):
                 v = np.array(w, float) - self.pos
                 dist = np.hypot(*v)
                 if dist < 9:
                     break
-                self.e.stick(self.to_screen(v / dist))
-                time.sleep(min(dist / self.speed, 5))
+                a, secs = math.atan2(v[1], v[0]), min(dist / self.speed, 4)
+                if stuck % 2:              # something is in the way: step aside, then try again
+                    a += math.radians(self.rng.integers(50, 130)) * (1 if stuck // 2 % 4 < 2 else -1)
+                    secs = min(1 + stuck * .2, 2.5)
+                before = self.pos
+                self.e.stick(self.to_screen((math.cos(a), math.sin(a))))
+                time.sleep(secs)
                 self.e.release()
                 time.sleep(.3)
-                self.locate()
-                if np.hypot(*(np.array(w) - self.pos)) > dist:
-                    self.calibrate()       # going the wrong way: the camera must have been turned
-                log("  at (%.0f,%.0f), heading for (%d,%d)" % (self.pos[0], self.pos[1], w[0], w[1]))
+                m = self.locate() - before
+                if np.hypot(*m) < .6 * secs * self.speed:
+                    stuck += 1
+                    turned = None
+                else:
+                    stuck += stuck % 2     # the side step worked, now straight on
+                    off = wrap(math.atan2(m[1], m[0]) - a)
+                    if abs(off) < math.radians(25):
+                        turned = None
+                    elif turned is not None and abs(wrap(off - turned)) < math.radians(15):
+                        self.yaw, turned = self.yaw + off, None      # twice the same: the camera was turned
+                        log("  the camera was turned, now yaw %.0f deg" % math.degrees(self.yaw))
+                    else:
+                        turned = off
+                log("  at (%.0f,%.0f), heading for (%d,%d)%s" % (self.pos[0], self.pos[1], w[0], w[1], ", stuck" if stuck % 2 else ""))
             else:
                 raise Stop("Couldn't walk back into the area, please move the character there")
         self.reset()
 
     def calibrate(self):
-        """Work out which way the camera points by walking a little and comparing map positions."""
-        dirs = [(0, -1), (0, 1), (1, 0), (-1, 0)]
-        if self.yaw is not None:           # try walking towards the middle first, not off an edge
-            v = self.to_screen(np.array([(ZONE[0] + ZONE[2]) / 2., (ZONE[1] + ZONE[3]) / 2.]) - self.pos)
-            dirs.sort(key=lambda d: -(d[0] * v[0] + d[1] * v[1]))
-        for d in dirs * 2:
-            a = self.locate().copy()
+        """Work out which way the camera points by walking a little and comparing map positions.
+
+        One walk can slide along a wall and point the wrong way, so unless it agrees with what we had,
+        a second walk in another direction has to confirm it.
+        """
+        seen = []
+        a = self.locate().copy()
+        for turn in (0, 60, -60, 120, -120, 180, 30, -30, 90, -90):
+            v = np.array([(self.zone[0] + self.zone[2]) / 2., (self.zone[1] + self.zone[3]) / 2.]) - a     # the middle first, not off an edge
+            base = math.atan2(v[1], v[0]) - (self.yaw or 0) + math.radians(turn)
+            d = (math.cos(base), math.sin(base))
             self.e.stick(d); time.sleep(1.); self.e.release(); time.sleep(.3)
-            b = self.locate()
-            m = b - a
-            if 20 < np.hypot(*m) < 28:     # otherwise we slid along a wall: try another direction
-                self.yaw = math.atan2(m[1], m[0]) - math.atan2(d[1], d[0])
-                self.speed = np.hypot(*m)
+            b = self.locate().copy()
+            m, a = b - a, b
+            if not 20 < np.hypot(*m) < 28:             # something was in the way: try another direction
+                continue
+            yaw = math.atan2(m[1], m[0]) - base
+            near = [y for y in seen + ([self.yaw] if self.yaw is not None else []) if abs(wrap(yaw - y)) < math.radians(12)]
+            seen.append(yaw)
+            if near:
+                self.yaw = near[0] + wrap(yaw - near[0]) / 2
+                self.speeds.append(np.hypot(*m))
+                self.speed = float(np.median(self.speeds[-9:]))
                 self.face = d
-                log("camera yaw %.0f deg, speed %.1f, position %s" % (math.degrees(self.yaw), self.speed, b))
+                log("camera yaw %.0f deg, speed %.1f, position %s" % (math.degrees(wrap(self.yaw)), self.speed, b))
                 return
         raise Stop("Can't walk freely here: move the character to open snow and start again")
 
@@ -294,6 +443,8 @@ class Miner:
 
     def read(self):
         time.sleep(.15)                    # let it catch up after stopping
+        if self.where:
+            self.locate()
         return self.level()
 
     def avoided(self, q):
@@ -327,7 +478,7 @@ class Miner:
         q = self.probe()
         dist = np.hypot(self.gx - q[0], self.gy - q[1])
         score = mass / (dist + (8 if self.seen else 25))
-        inside = (self.gx >= ZONE[0]) & (self.gx <= ZONE[2]) & (self.gy >= ZONE[1]) & (self.gy <= ZONE[3])
+        inside = (self.gx >= self.zone[0]) & (self.gx <= self.zone[2]) & (self.gy >= self.zone[1]) & (self.gy <= self.zone[3])
         score[~inside | (dist < 1)] = 0
         for x, y, _ in self.avoid:
             score[np.hypot(self.gx - x, self.gy - y) < R_YEL] *= .01
@@ -340,6 +491,8 @@ class Miner:
 
         Returns True if something was in the way.
         """
+        if self.where:
+            return self.walk_live(goal)
         v = goal - self.pos
         dist = max(np.hypot(*v) - AHEAD, 1.)
         v = v / max(np.hypot(*v), .01)
@@ -375,7 +528,67 @@ class Miner:
         self.e.release()
         self.pos = start + v * self.speed * (time.time() - t + .02)
         self.since_fix += 1
+        self.walked += np.hypot(*(self.pos - start))
         return still >= 3
+
+    def walk_live(self, goal):
+        """walk_to() with the position from memory: knows when it's there, stuck, or about to leave the area."""
+        self.locate()
+        start, v = self.pos, goal - self.pos
+        dist = np.hypot(*v)
+        v = v / dist if dist > .01 else np.array([0., 1.])
+        self.face = self.to_screen(v)
+        x0, y0, x1, y1 = self.zone
+        now, sampled, blocked = self.level(), start, False
+        track = [(time.time(), start)]     # the last half second
+        self.e.stick(self.face)
+        t = shown = time.time()
+        while time.time() - t < dist / self.speed + 1.5:
+            self.e.check()
+            p = self.here()
+            if p is None:
+                break
+            self.pos = p
+            c = self.level()
+            if c != now or np.hypot(*(p - sampled)) > 3:
+                self.observe(c, p + AHEAD * v)
+                sampled = p
+            if c == "Y" and self.avoided(p):
+                c = "."
+            if c == "R" or (c != now and (".YBR".index(c) > ".YBR".index(now) or now in "BR")):
+                break
+            now = c
+            if np.dot(goal - p, v) < 1.5:  # it rolls on a little
+                break
+            if (p[0] > x1 + 5 and v[0] > 0) or (p[0] < x0 - 8 and v[0] < 0) or (p[1] > y1 + 8 and v[1] > 0) or (
+                    p[1] < y0 - 8 and v[1] < 0):
+                break                      # leaving the area
+            track = [q for q in track if time.time() - q[0] < .5] + [(time.time(), p)]
+            if time.time() - t > .8 and np.hypot(*(p - track[0][1])) < 3:      # would be 12 when walking freely
+                blocked = True
+                break
+            if time.time() - shown > 1:    # for the log, and in case a reward card is late
+                shown = time.time()
+                if self.card_visible(self.e.shot(0)):
+                    self.e.release()
+                    log("  a reward card is open, collecting it first")
+                    self.log.event("late-card")
+                    self.collect()
+                    self.reset()
+                    return False
+            time.sleep(.02)
+        self.e.release()
+        m = self.pos - start
+        if not blocked and np.hypot(*m) > 10:          # keep the camera direction right
+            off = wrap(math.atan2(m[1], m[0]) - math.atan2(v[1], v[0]))
+            if abs(off) < math.radians(15):
+                self.yaw, self.turned = self.yaw + off / 2, None
+            elif self.turned is not None and abs(wrap(off - self.turned)) < math.radians(15):
+                self.yaw, self.turned = self.yaw + off, None
+                log("  the camera was turned, now yaw %.0f deg" % math.degrees(wrap(self.yaw)))
+            else:                          # could be sliding along something: believe it when it happens twice
+                self.turned = off
+        return blocked
 
     def hud_visible(self, f):
         return cv2.minMaxLoc(cv2.matchTemplate(f[110:160, 888:940], self.hud, cv2.TM_CCOEFF_NORMED))[1] > .8
@@ -389,56 +602,72 @@ class Miner:
     def bubble_visible(self, f):
         """A speech bubble in place of our name tag: the game saying we dug in the wrong place.
 
-        Matches the pictures in the bubbles folder, or any white bubble there. New ones are saved to
-        that folder. Frames are always 960x540, whatever the window size.
+        Only the pictures in the bubbles folder count. Other bubbles are logged but don't stop the digging:
+        "Cai do la gi the~?" (what's that?) for one comes just before a reward. Frames are always 960x540,
+        whatever the window size.
         """
-        area = f[160:245, 340:620]
+        area = f[160:300, 340:620]         # how low it is depends on how tall the character is
         if cv2.minMaxLoc(cv2.matchTemplate(area, self.broken, cv2.TM_CCOEFF_NORMED))[1] > .75:
             return False                   # "the item is broken": says nothing about the spot
         for b in self.bubbles:
             if cv2.minMaxLoc(cv2.matchTemplate(area, b, cv2.TM_CCOEFF_NORMED))[1] > .75:
                 return True
         if (f[188:224, 420:540].min(2) > 245).mean() > .5:
-            b = f[186:226, 398:562].copy()
-            self.bubbles.append(b)
-            cv2.imwrite(os.path.join(ASSETS, "bubbles", time.strftime("new-%Y%m%d-%H%M%S.png")), b)
-            return True
+            if self.log.event("other-bubble", lead_up=False, gap=10):
+                log("  a bubble that isn't about a wrong spot, carrying on")
         return False
 
     def repair_if_asked(self, f):
         """Answer the "repair the broken item?" dialog. True if it was there.
 
-        Only pays when the button shows the usual 4000 in-game cash, never gems or another price.
+        The price depends on the shovel, and is always in-game cash.
         """
         like = lambda area, t: cv2.minMaxLoc(cv2.matchTemplate(area, t, cv2.TM_CCOEFF_NORMED))[1]
         if like(f[80:130, 340:620], self.repair_title) < .85:
             return False
         if getattr(self.a, "no_repair", False):
             raise Stop("The shovel is broken and repairing is switched off")
-        if like(f[358:422, 400:560], self.repair_price) < .93:
-            cv2.imwrite(os.path.join(OUT, "stopped.png"), f)
-            raise Stop("The repair price isn't the usual 4000 cash, please repair it yourself. See stopped.png")
+        self.log.event("repair", lead_up=False)    # shows the price
         self.e.tap(REPAIR_BTN)
         self.state["repairs"] += 1
-        log("shovel repaired for 4000 cash")
+        log("shovel repaired")
         time.sleep(2)
         if like(self.e.shot()[80:130, 340:620], self.repair_title) > .85:
             raise Stop("The repair didn't go through")
         return True
 
+    def pickup_icon(self, f):
+        """Where the "pick up" hand above a giant treasure is, or None."""
+        _, score, _, at = cv2.minMaxLoc(cv2.matchTemplate(f[20:330, 300:660], self.pickup, cv2.TM_CCOEFF_NORMED))
+        h, w = self.pickup.shape[:2]
+        return (300 + at[0] + w // 2, 20 + at[1] + h // 2) if score > .8 else None
+
     def dig(self):
         """Dig for as long as the signal stays red; rare items can take many digs.
 
-        The signal holds steady between digs and drops the moment the treasure is out, just before the
-        reward card. Returns the number of digs, 0 if it was still red after max_digs, -1 if a speech
-        bubble says this is the wrong spot, or None if the signal went away without a reward.
+        The signal holds steady between digs and drops the moment the treasure is out, a second or two
+        before the reward card. If no card comes, it digs a few more times (and taps the pick-up hand if
+        a giant treasure shows one). Returns the number of digs, 0 if it was still red after max_digs,
+        -1 if a speech bubble says this is the wrong spot, or None if the signal went away without a reward.
         """
         end = time.time() + 7              # let a bubble from an earlier dig fade first
         while self.bubble_visible(self.e.shot()) and time.time() < end:
             time.sleep(.3)
-        n, gone = 0, None                  # gone: since when the signal isn't red any more
-        while n < self.a.max_digs or gone:
-            if not gone:
+        n = extra = 0
+        lost = None                        # since when the signal isn't red any more
+        while n < self.a.max_digs or lost:
+            if lost and time.time() - lost > 3 * (extra + 1):
+                if extra >= 4:
+                    return None
+                hand = self.pickup_icon(self.e.shot()) if extra else None
+                self.log.event("extra-%s" % ("hand" if hand else "dig"), lead_up=False)
+                log("  no card yet, %s" % ("tapping the pick-up hand" if hand else "digging once more"))
+                self.e.tap(hand or DIG_BTN)
+                extra += 1
+                if not hand:
+                    n += 1
+                    self.state["digs"] += 1
+            elif not lost:
                 self.e.tap(DIG_BTN)
                 n += 1
                 self.state["digs"] += 1
@@ -454,17 +683,16 @@ class Miner:
                     n -= 1                 # that tap opened the dialog, it wasn't a dig
                     self.state["digs"] -= 1
                     break
-                if self.bubble_visible(f):
-                    return -1
                 if self.level() == "R":
-                    gone = None
-                elif not gone:
-                    gone = time.time()
-                elif time.time() - gone > 6:
-                    return None
+                    lost = None
+                elif not lost:
+                    lost = time.time()
+                if self.bubble_visible(f):
+                    return None if lost else -1
         return 0
 
     def collect(self):
+        self.state["rewards"] += 1
         end, saved = time.time() + 25, False
         while time.time() < end:
             f = self.e.shot()
@@ -483,31 +711,47 @@ class Miner:
                     if reward_tier(f) == "PINK":
                         time.sleep(2.5)    # wait for the reveal
                         f = self.e.shot()
-                    path = os.path.join(OUT, "rewards", time.strftime("%Y%m%d-%H%M%S.png"))
-                    cv2.imwrite(path, f)
+                    path = os.path.join(OUT, "rewards", time.strftime("%Y%m%d-%H%M%S-") + "ld%d.jpg" % self.e.index)
+                    cv2.imwrite(path, f, [cv2.IMWRITE_JPEG_QUALITY, 80])
                     tier = reward_tier(f)
                     self.state["tiers"][tier] = self.state["tiers"].get(tier, 0) + 1
                     self.state["last_reward"] = path
                     saved = True
                 self.e.tap(CONTINUE)
                 time.sleep(.9)
-        cv2.imwrite(os.path.join(OUT, "stopped.png"), self.e.shot())
-        raise Stop("Unexpected screen after the reward. See stopped.png")
+        raise Stop("Unexpected screen after the reward")
 
     def run(self):
+        log_listeners().append(self.log.line)
+        self.e.on_frame = self.log.frame
+        try:
+            self._run()
+        except BaseException as e:         # also when the user stops it: there may have been a reason
+            log("run ended: %s" % (e or type(e).__name__))
+            self.log.event("stopped")
+            log("log and pictures are in", self.log.dir)
+            raise
+        finally:
+            log("totals:", {k: v for k, v in self.state.items() if k not in ("signal", "last_reward")})
+            self.e.on_frame = None
+            log_listeners().remove(self.log.line)
+
+    def _run(self):
         self.connect_memory()
+        self.locate_on_map()
+        self.connect_position()
         self.calibrate()
         if self.outside():
             self.go_back()
         wrong = 0                          # "no signal" bubbles in a row
-        digs = fails = moves = blocked = chase = 0
+        stuck = drifts = fails = moves = blocked = chase = 0
         t0 = time.time()
-        while not self.a.max_rewards or digs < self.a.max_rewards:
+        while not self.a.max_rewards or self.state["rewards"] < self.a.max_rewards:
             c = self.read()
             q = self.probe()
             self.state["signal"] = c
             log("at (%.1f,%.1f) signal %s" % (q[0], q[1], {"R": "RED", "B": "blue", "Y": "yellow", ".": "none"}[c]))
-            if c == "R" and not (ZONE[0] - 10 < q[0] < ZONE[2] + 10 and ZONE[1] - 10 < q[1] < ZONE[3] + 10):
+            if c == "R" and not (self.zone[0] - 10 < q[0] < self.zone[2] + 10 and self.zone[1] - 10 < q[1] < self.zone[3] + 10):
                 log("  outside the area, not digging")
                 c, self.since_fix = "X", 99
             if c == "R":
@@ -517,13 +761,13 @@ class Miner:
                 n = self.dig()
                 if n == -1:
                     log("  'no signal' bubble: wrong spot, searching on")
+                    self.log.event("wrong-spot")
                     self.p[np.hypot(self.gx - q[0], self.gy - q[1]) < R_RED] *= .02
                     self.p /= self.p.sum()
                     wrong += 1
                     self.state["wrong"] += 1
                     if wrong >= 4:
-                        cv2.imwrite(os.path.join(OUT, "stopped.png"), self.e.shot())
-                        raise Stop("4 wrong spots in a row, stopping to save the shovel. See stopped.png")
+                        raise Stop("4 wrong spots in a row, stopping to save the shovel")
                     if wrong == 2:         # memory says red but the game disagrees: look it up again
                         self.connect_memory()
                     if wrong >= 2:
@@ -534,18 +778,23 @@ class Miner:
                     self.walk_to(self.next_goal())
                     moves += 1
                     continue
-                wrong = 0
-                moves = chase = 0
+                wrong = moves = 0
+                if n is None and self.level() in "YB":
+                    log("  the swing moved us out of the red, going back for it")
+                    self.log.event("slipped")
+                    continue               # keep what we know about where it is
+                chase = 0
                 self.reset()
                 if n:
-                    digs += 1; fails = 0
-                    self.state["rewards"] = digs
+                    fails, digs = 0, self.state["rewards"]
                     log("*** reward #%d after %d dig(s) (%.1f min, %.0f s each)" % (digs, n, (time.time() - t0) / 60, (time.time() - t0) / digs))
                 elif n is None:
                     log("  the signal went away without a reward (somebody else got it?), moving on")
+                    self.log.event("signal-gone")
                 else:
                     fails += 1
                     log("  no reward after %d digs, moving on" % self.a.max_digs)
+                    self.log.event("no-reward")
                     if fails >= 3:
                         raise Stop("No reward at 3 spots in a row: shovel used up or backpack full?")
                 c = "."                    # the spot is spent: look elsewhere
@@ -558,25 +807,45 @@ class Miner:
                     self.avoid.append((q[0], q[1], time.time() + 180))
                     chase = 0
                     self.reset()
-            if c == "X" or blocked or self.since_fix >= 8:
-                guess, trusted = self.pos, c != "X" and not blocked
-                self.locate()
-                if trusted and np.hypot(*(self.pos - guess)) > 12:
-                    log("  not where expected, was the camera turned? Recalibrating")
+            if self.where:                 # always knows where we are
+                stuck = stuck + 1 if blocked else 0
+                if stuck >= 5:             # a menu in the way? Stops if the map doesn't open
+                    log("  can't move, checking the screen")
+                    self.log.event("stuck")
+                    self.locate_on_map()
                     self.calibrate()
-                    self.reset()
+                    stuck = blocked = 0
                 if self.outside():
                     self.go_back()
                     continue
+            elif c == "X" or blocked or self.since_fix >= 8 or self.walked > (40 if AREAS[self.area]["cliff"] and self.pos[0] > self.zone[2] - 16 else FIX_EVERY):
+                # (sooner near the cliff in the east: falling off it means a minute of walking back)
+                guess, trusted = self.pos, c != "X" and not blocked
+                self.locate()
+                drift = np.hypot(*(self.pos - guess))
+                if self.outside():
+                    self.go_back()
+                    continue
+                if trusted and drift > 12:
+                    drifts += 1
+                    log("  drifted: thought (%.0f,%.0f), map says (%.0f,%.0f)" % (guess[0], guess[1], self.pos[0], self.pos[1]))
+                    if drift > 25 or drifts >= 2:      # maybe the camera was turned
+                        self.calibrate()
+                        drifts = 0
+                    self.reset()
+                elif trusted:
+                    drifts = 0
             goal = self.next_goal()
             blocked = self.walk_to(goal)
             if blocked:                    # don't aim there again for now
                 log("  blocked on the way to (%.0f,%.0f)" % tuple(goal))
+                self.log.event("blocked", lead_up=False, gap=30)
                 self.p[np.hypot(self.gx - goal[0], self.gy - goal[1]) < 6] *= .05
                 self.p /= self.p.sum()
             moves += 1
             if moves > 150:
                 log("nothing found in 150 moves, resting 30 s before searching again")
+                self.log.event("nothing-found", lead_up=False)
                 moves = 0
                 self.reset()
                 for _ in range(30):
@@ -589,7 +858,7 @@ if __name__ == "__main__":
     ap.add_argument("--index", type=int, default=2, help="LDPlayer index (LDPlayer-2 = 2)")
     ap.add_argument("--max-rewards", type=int, default=0, help="stop after this many rewards (0 = no limit)")
     ap.add_argument("--max-digs", type=int, default=100, help="give up on a spot that is still red after this many digs")
-    ap.add_argument("--no-repair", action="store_true", help="stop when the shovel breaks instead of paying 4000 cash")
+    ap.add_argument("--no-repair", action="store_true", help="stop when the shovel breaks instead of paying for a repair")
     ap.add_argument("--dry-run", action="store_true", help="stop at the first red spot without digging")
     args = ap.parse_args()
     emu = None
