@@ -50,6 +50,8 @@ class Panel:
         self.limit.pack(side="left")
         self.repair = tk.BooleanVar(value=True)
         ttk.Checkbutton(top, text="Repair shovel", variable=self.repair).pack(side="left", padx=(12, 0))
+        self.follow = tk.BooleanVar(value=True)
+        ttk.Checkbutton(top, text="Walk between the two areas", variable=self.follow).pack(side="left", padx=(12, 0))
 
         stats = ttk.LabelFrame(self.tab, text="Stats", padding=8)
         stats.grid(row=1, column=0, sticky="nsew", padx=8)
@@ -97,15 +99,15 @@ class Panel:
         self.emu = self.miner = None
         self.started, self.ended = time.time(), None
         self.values["Status"]["text"] = "Running"
-        self.thread = threading.Thread(target=self.work, args=(self.index, limit, not self.repair.get()), daemon=True)
+        self.thread = threading.Thread(target=self.work, args=(self.index, limit, not self.repair.get(), not self.follow.get()), daemon=True)
         self.thread.start()
 
-    def work(self, index, limit, no_repair):
+    def work(self, index, limit, no_repair, stay):
         am.log_listeners().append(self.lines.put)
         try:
             self.emu = am.Emulator(index)
             self.miner = am.Miner(self.emu, argparse.Namespace(max_rewards=limit, dry_run=False, max_digs=100,
-                                                                   no_repair=no_repair))
+                                                                   no_repair=no_repair, stay=stay))
             self.miner.run()
             am.log("finished")
         except am.Stop as e:

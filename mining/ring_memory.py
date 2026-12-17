@@ -58,8 +58,9 @@ class RingMemory:
         pointer = lambda x: (x >> np.uint64(32) >= 0x7000) & (x >> np.uint64(32) <= 0x7FFF) & (x & np.uint64(7) == 0)
         high, low = np.uint64(32), np.uint64(0xFFFFFFFF)
         ok = (at(-0x10) == 0x4120000000000000) & (at(-0x50) == 0x3F800000)      # 10.0 and 1.0 in the one before
-        ok &= pointer(at(-0x58)) & pointer(at(0)) & (at(8) == 0) & pointer(at(0x18)) & (at(0x20) == 0)
+        ok &= pointer(at(-0x58)) & pointer(at(0)) & (at(8) == 0) & pointer(at(0x18)) & (at(0x20) & low == 0)
         ok &= (at(0x28) & low == 0) & (at(0x28) >> high <= 3)
+        # (0x24 can hold anything: it was 0 in two windows and a leftover number in a third)
         # (0x30 is the pulse timer: it runs whenever there is a signal)
         return np.flatnonzero(ok) + pre
 

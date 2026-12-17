@@ -26,6 +26,7 @@ from ctypes import wintypes as wt
 import cv2
 import numpy as np
 
+from nav import Walker, shared, wrap
 from pos_memory import PosMemory
 from ring_memory import RingMemory
 from run_log import RunLog
@@ -51,14 +52,21 @@ WAY_BACK_WEST = [(-98, 48), (-40, 45), (-20, 40)]
 #   zone      x0, y0, x1, y1 we are willing to walk in
 #   landmark  picture of a static piece of the map, and where its top left corner is from the dig icon
 #   icon      where the dig icon is in the game's own coordinates
+#   burst     minute of the hour when the treasures come, for BURST minutes; hardly any outside that
 #   cliff     True if stepping off the east side means a long way back
+BURST = 17
+# the carousel between them can be seen on the map from nearly everywhere; where it is from area 1's dig icon
+CAROUSEL = ("map_patch_3.png", 309, -50)
+# the way from area 1 to area 2, in map px from area 1's dig icon: both are only open on one side
+ROUTE = [(20, -10), (74, -72), (82, -188), (205, -186), (560, -190), (606, -226), (686, -219), (737, -150), (738, -60)]
 AREAS = {
-    1: dict(zone=(-62, -64, 60, 78), landmark=("map_patch.png", 100, -137), icon=(-61.7, -.9), cliff=True),       # west, treasures :53 to :09
-    2: dict(zone=(-75, -45, 130, 180), landmark=("map_patch_2.png", 118, -120), icon=(61.3, 14.44), cliff=False),  # east, treasures :27 to :43
+    1: dict(zone=(-66, -64, 63, 80), landmark=("map_patch.png", 100, -137), icon=(-61.7, -.9), burst=53, cliff=True),       # west, treasures :53 to :09
+    2: dict(zone=(-75, -45, 130, 180), landmark=("map_patch_2.png", 118, -120), icon=(61.3, 14.44), burst=27, cliff=False),  # east, treasures :27 to :43
 }
-# how close the treasure is at each colour, measured by criss-crossing two treasures
-R_RED, R_BLUE, R_YEL = 4.8, 11.0, 26.5
-AHEAD = -1.0                   # the reading lags slightly behind where we are
+# how close the treasure is at each colour, and how far in front of us that is measured from; fitted to
+# 1700 readings around 90 treasures, logged with the position from memory
+R_RED, R_BLUE, R_YEL = 3.5, 9.25, 25.5
+AHEAD = 1.5
 
 NO_WINDOW = 0x08000000                     # no console flash when started from the GUI
 u32 = ctypes.windll.user32
@@ -174,6 +182,11 @@ class Emulator:
             self._post(0x200, 1, *self.held)
             time.sleep(.02)
 
+    def steer(self, d):
+        """Change direction without letting go of the stick."""
+        self.held = (STICK[0] + STICK_R * d[0], STICK[1] + STICK_R * d[1])
+        self._post(0x200, 1, *self.held)
+
     def release(self):
         if self.held:
             self._post(0x202, 0, *self.held)
@@ -185,16 +198,12 @@ def scene_moved(a, b):
     return (np.abs(a - b).max(2) > 6).mean() > .04
 
 
-def wrap(a):
-    """An angle in radians as -pi..pi."""
-    return (a + math.pi) % (2 * math.pi) - math.pi
-
-
 class Miner:
     def __init__(self, emu, args):
         self.e, self.a = emu, args
         self.rng = np.random.default_rng()
         self.landmarks = {k: cv2.imread(os.path.join(ASSETS, a["landmark"][0])) for k, a in AREAS.items()}
+        self.carousel = cv2.imread(os.path.join(ASSETS, CAROUSEL[0]))
         self.area = None                   # seen on the first look at the map
         self.face = (0., 1.)               # screen direction we face
         self.speed = 24.                   # map px per second, calibrated
@@ -210,10 +219,19 @@ class Miner:
         self.hud = cv2.imread(os.path.join(ASSETS, "hud_icon.png"))
         self.mem = None
         self.where = None                  # our position in memory, once found
+        self.next_camera = 0               # when to look for it again
+        self.knows_yaw = False             # the camera direction is read from memory
+        self.walker = Walker(self, shared(os.path.join(ASSETS, "walkmap.json"), os.path.join(OUT, "walkmap.json")), log)
         self.log = RunLog(os.path.join(OUT, "logs"), emu.index)
+        self.blues = 0
+        self.off_before = None             # how far the last walk was off the camera direction, if a lot
+        self.small, self.glimpses, self.glimpse, self.ran_in = [], 0, None, 0      # see fiddling()
         self.turned = None                 # how far off the last walk was, if a lot
         self.avoid = []                    # (x, y, until): signals we could not pin down
         self.reset()
+
+    def in_burst(self):
+        return (time.localtime().tm_min - AREAS[self.area]["burst"]) % 60 < BURST
 
     def set_zone(self, zone):
         self.zone = zone
@@ -249,6 +267,14 @@ class Miner:
         x, z = AREAS[self.area]["icon"]
         return np.array([(p[0] - x) * UNIT, (z - p[1]) * UNIT])
 
+    def village(self):
+        """Our position from memory in map px from the dig icon of area 1, wherever we are, or None."""
+        p = self.where.read() if self.where else None
+        if p is None:
+            return None
+        x, z = AREAS[1]["icon"]
+        return np.array([(p[0] - x) * UNIT, (z - p[1]) * UNIT])
+
     def locate(self):
         """Update our position, from memory if we can."""
         p = self.here()
@@ -280,10 +306,10 @@ class Miner:
                         seen.append(where.sample())
                     self.e.release()
                     time.sleep(.3)
-                    if where.confirm(seen):
+                    if where.confirm(seen, d):
                         self.where = where
                         self.pos = self.here()
-                        log("found the position in memory (%d copies)" % len(where.at))
+                        log("found the position in memory (%d copies, %d with the camera)" % (len(where.at), len(where.cams)))
                         return
             log("  not found (%d candidates), looking at the map again" % n)
             self.locate_on_map()
@@ -343,7 +369,19 @@ class Miner:
                     self.reset()
                     log("in excavation area %d" % k)
                 return best[1]
-        return None
+        tpl = self.carousel
+        _, score, _, loc = cv2.minMaxLoc(cv2.matchTemplate(f, tpl, cv2.TM_CCOEFF_NORMED))
+        if score < .8:
+            return None
+        icons = {k: (loc[0] - CAROUSEL[1] + (a["icon"][0] - AREAS[1]["icon"][0]) * UNIT,
+                     loc[1] - CAROUSEL[2] + (AREAS[1]["icon"][1] - a["icon"][1]) * UNIT) for k, a in AREAS.items()}
+        if not self.area:
+            k = min(icons, key=lambda k: np.hypot(icons[k][0] - MAP_ME[0], icons[k][1] - MAP_ME[1]))
+            self.area = k
+            self.set_zone(AREAS[k]["zone"])
+            self.reset()
+            log("outside the areas, nearest to %d" % k)
+        return int(round(icons[self.area][0])), int(round(icons[self.area][1]))
 
     def outside(self):
         x, y = self.pos
@@ -353,6 +391,15 @@ class Miner:
     def go_back(self):
         """We ended up outside the area: follow the road back in, checking the map at every corner."""
         log("outside the excavation area at (%.0f,%.0f), walking back in" % tuple(self.pos))
+        self.log.event("outside")
+        if self.where:
+            for attempt in range(3):
+                if self.enter():
+                    self.locate()
+                    self.reset()
+                    log("  back in at (%.0f,%.0f)" % tuple(self.pos))
+                    return
+            raise Stop("Couldn't walk back into the area, please move the character there")
         start = int(np.argmin([np.hypot(*(self.pos - w)) for w in WAY_BACK[:-1]]))
         x0, y0, x1, y1 = self.zone
         if self.area != 1:                 # no cliffs: go straight in
@@ -399,12 +446,62 @@ class Miner:
                 raise Stop("Couldn't walk back into the area, please move the character there")
         self.reset()
 
+    def enter(self):
+        """Walk into our area from wherever we are in the village."""
+        x0, y0, x1, y1 = self.zone
+        dx, dy = ((AREAS[self.area]["icon"][0] - AREAS[1]["icon"][0]) * UNIT, (AREAS[1]["icon"][1] - AREAS[self.area]["icon"][1]) * UNIT)
+        p = self.here()
+        way = ROUTE if self.area == 2 else ROUTE[::-1]
+        if p is not None and ((p[0] < x1 + 5 if self.area == 1 else p[0] > x0 - 15) and y0 - 60 < p[1] < y1 + 100):
+            way = []                       # next to it, on the open side
+        elif p is not None:                # join the route where it's nearest
+            v = self.village()
+            way = way[int(np.argmin([len(self.walker.map.route(v, w) or range(9999)) for w in way])):]
+        for w in way:
+            if not self.walker.go(w, near=14, limit=90):
+                break                      # try straight from here
+        p = self.here()
+        if p is None:
+            return False
+        inner = np.array([min(max(p[0], x0 + 30), x1 - 30), min(max(p[1], y0 + 30), y1 - 30)])
+        return self.walker.go(inner + (dx, dy), limit=90)
+
+    def switch_area(self):
+        """Go to the other area."""
+        self.area = 3 - self.area
+        log("walking to excavation area %d" % self.area)
+        self.set_zone(AREAS[self.area]["zone"])
+        self.avoid = []
+        self.reset()
+        t = time.time()
+        for attempt in range(3):
+            if self.enter():
+                log("in excavation area %d after %.0f s" % (self.area, time.time() - t))
+                self.locate()
+                self.reset()
+                return
+            self.log.event("lost-way")
+            log("  didn't get there, trying again")
+            self.locate()
+        raise Stop("Couldn't walk to excavation area %d" % self.area)
+
+    def due_elsewhere(self):
+        """True when the next treasures come in the other area (and this one's have run out)."""
+        if self.where is None or getattr(self.a, "stay", False):
+            return False
+        return (2 if 10 <= time.localtime().tm_min < 44 else 1) != self.area
+
     def calibrate(self):
         """Work out which way the camera points by walking a little and comparing map positions.
 
         One walk can slide along a wall and point the wrong way, so unless it agrees with what we had,
         a second walk in another direction has to confirm it.
         """
+        yaw = self.where.yaw() if self.where else None
+        if yaw is not None:
+            self.yaw, self.speed = yaw, 24.
+            log("camera yaw %.0f deg (from memory), position %.0f,%.0f" % (math.degrees(yaw), *self.locate()))
+            return
         seen = []
         a = self.locate().copy()
         for turn in (0, 60, -60, 120, -120, 180, 30, -30, 90, -90):
@@ -429,6 +526,12 @@ class Miner:
         raise Stop("Can't walk freely here: move the character to open snow and start again")
 
     def to_screen(self, v):
+        yaw = self.where.yaw() if self.where else None
+        if yaw is not None:                # no need to work it out from walking
+            if self.yaw is not None and abs(wrap(yaw - self.yaw)) > math.radians(25):
+                log("  the camera was turned, now yaw %.0f deg" % math.degrees(yaw))
+            self.yaw = yaw
+        self.knows_yaw = yaw is not None
         c, s = math.cos(-self.yaw), math.sin(-self.yaw)
         return (v[0] * c - v[1] * s, v[0] * s + v[1] * c)
 
@@ -445,6 +548,12 @@ class Miner:
         time.sleep(.15)                    # let it catch up after stopping
         if self.where:
             self.locate()
+            if self.where and len(self.where.at) < 5:
+                self.connect_position()    # running out of copies: find fresh ones
+            if self.where and not self.where.cams and self.yaw is not None and time.time() > self.next_camera:
+                self.next_camera = time.time() + 120
+                n = self.where.find_camera(self.yaw, self.e.check)
+                log("  %s the camera in memory" % ("found" if n else "didn't find"))
         return self.level()
 
     def avoided(self, q):
@@ -531,8 +640,46 @@ class Miner:
         self.walked += np.hypot(*(self.pos - start))
         return still >= 3
 
-    def walk_live(self, goal):
-        """walk_to() with the position from memory: knows when it's there, stuck, or about to leave the area."""
+    def fiddling(self, c, q):
+        """True when we keep turning around on one spot without getting to red.
+
+        The signal is measured at the shovel, in front of us. Standing on top of the treasure, or with it
+        just past the edge of the area, every small turn swings the shovel away from it again.
+        """
+        if self.glimpse is not None and c != "R":          # was red for a moment
+            self.glimpses += 1
+        if c in "R.":
+            self.small, self.glimpses, self.blues = [], 0, 0
+        else:
+            self.blues = self.blues + (c == "B") if self.small else int(c == "B")
+            self.small = [p for p in self.small if np.hypot(*(p - q)) < 9] + [q]
+        self.glimpse = None
+        return self.glimpses >= 2 or (len(self.small) >= 6 and self.blues >= 3)
+
+    def run_in(self):
+        """Step back from where the treasure must be, and walk straight in so the shovel goes over it."""
+        mass = cv2.GaussianBlur(self.p, (0, 0), 2)
+        i = np.unravel_index(mass.argmax(), mass.shape)
+        spot = np.array([self.gx[i], self.gy[i]])
+        x0, y0, x1, y1 = self.zone
+        edge = min(spot[0] - x0, x1 - spot[0], spot[1] - y0, y1 - spot[1]) < 8
+        u = self.pos - spot
+        if edge or np.hypot(*u) < 3 or self.ran_in % 2:    # from the middle of the area, or another side than before
+            u = np.array([(x0 + x1) / 2., (y0 + y1) / 2.]) - spot
+        u = u / max(np.hypot(*u), .1)
+        self.ran_in += 1
+        log("  fiddling on the spot, stepping back and coming in again")
+        self.small, self.glimpses, self.blues = [], 0, 0
+        back = spot + 14 * u
+        self.walk_live(np.array([min(max(back[0], x0), x1), min(max(back[1], y0), y1)]), stop="")
+        self.walk_live(spot - 2 * u, stop="R")
+        self.glimpse = None
+
+    def walk_live(self, goal, stop="change"):
+        """walk_to() with the position from memory: knows when it's there, stuck, or about to leave the area.
+
+        stop: "change" stops when the signal gets stronger or we lose it, "R" only at red, "" not for the signal.
+        """
         self.locate()
         start, v = self.pos, goal - self.pos
         dist = np.hypot(*v)
@@ -555,7 +702,10 @@ class Miner:
                 sampled = p
             if c == "Y" and self.avoided(p):
                 c = "."
-            if c == "R" or (c != now and (".YBR".index(c) > ".YBR".index(now) or now in "BR")):
+            if c == "R" and stop:
+                self.glimpse = p
+                break
+            if stop == "change" and c != now and (".YBR".index(c) > ".YBR".index(now) or now in "BR"):
                 break
             now = c
             if np.dot(goal - p, v) < 1.5:  # it rolls on a little
@@ -564,6 +714,16 @@ class Miner:
                     p[1] < y0 - 8 and v[1] < 0):
                 break                      # leaving the area
             track = [q for q in track if time.time() - q[0] < .5] + [(time.time(), p)]
+            if time.time() - t > .6 and not self.knows_yaw:       # full speed in another direction: the camera was turned
+                w, dt = p - track[0][1], time.time() - track[0][0]
+                off = wrap(math.atan2(w[1], w[0]) - math.atan2(v[1], v[0]))
+                if dt > .35 and abs(off) > math.radians(20) and np.hypot(*w) > .9 * self.speed * dt:
+                    self.yaw = wrap(self.yaw + off)
+                    log("  the camera was turned, now yaw %.0f deg" % math.degrees(self.yaw))
+                    v = (goal - p) / max(np.hypot(*(goal - p)), .1)
+                    self.face = self.to_screen(v)
+                    self.e.steer(self.face)
+                    start, t, dist, track = p, time.time(), np.hypot(*(goal - p)), [(time.time(), p)]
             if time.time() - t > .8 and np.hypot(*(p - track[0][1])) < 3:      # would be 12 when walking freely
                 blocked = True
                 break
@@ -578,8 +738,21 @@ class Miner:
                     return False
             time.sleep(.02)
         self.e.release()
+        self.log.line("    walk (%.0f,%.0f) to (%.0f,%.0f), got to (%.0f,%.0f) in %.1f s, stick (%.2f,%.2f), yaw %.0f%s" % (
+            start[0], start[1], goal[0], goal[1], self.pos[0], self.pos[1], time.time() - t, self.face[0], self.face[1],
+            math.degrees(self.yaw), " from memory" if self.knows_yaw else ""))
         m = self.pos - start
-        if not blocked and np.hypot(*m) > 10:          # keep the camera direction right
+        if self.knows_yaw and np.hypot(*m) > 12 and np.hypot(*m) > .88 * self.speed * (time.time() - t):
+            off, before = wrap(math.atan2(m[1], m[0]) - math.atan2(v[1], v[0])), self.off_before
+            self.off_before = off if abs(off) > math.radians(20) else None
+            # once can be sliding around something; twice the same, in different places, can't
+            if before is not None and self.off_before is not None and abs(wrap(off - before)) < math.radians(12):
+                self.off_before = None
+                log("  walked another way than the camera says, not trusting it for now")
+                self.log.event("camera")
+                self.where.cams = []       # go by how we walk, and look for the camera again later
+                self.knows_yaw, self.next_camera = False, time.time() + 30
+        if not blocked and not self.knows_yaw and np.hypot(*m) > 10:          # keep the camera direction right
             off = wrap(math.atan2(m[1], m[0]) - math.atan2(v[1], v[0]))
             if abs(off) < math.radians(15):
                 self.yaw, self.turned = self.yaw + off / 2, None
@@ -673,7 +846,7 @@ class Miner:
                 self.state["digs"] += 1
                 if n % 10 == 0:
                     log("  %d digs and still red, carrying on" % n)
-            end = time.time() + self.rng.integers(low=1300, high=1900, size=1)[0] / 1000.0
+            end = time.time() + self.rng.integers(low=500, high=900, size=1)[0] / 1000.0
             while time.time() < end:
                 f = self.e.shot()
                 if self.card_visible(f):
@@ -741,7 +914,9 @@ class Miner:
         self.locate_on_map()
         self.connect_position()
         self.calibrate()
-        if self.outside():
+        if self.due_elsewhere():
+            self.switch_area()
+        elif self.outside():
             self.go_back()
         wrong = 0                          # "no signal" bubbles in a row
         stuck = drifts = fails = moves = blocked = chase = 0
@@ -751,6 +926,16 @@ class Miner:
             q = self.probe()
             self.state["signal"] = c
             log("at (%.1f,%.1f) signal %s" % (q[0], q[1], {"R": "RED", "B": "blue", "Y": "yellow", ".": "none"}[c]))
+            if self.where and self.fiddling(c, q) and not self.avoided(q):
+                self.observe(c)
+                chase += 1
+                self.run_in()
+                if chase < 35:
+                    continue
+            if c == "." and self.due_elsewhere():
+                self.switch_area()
+                moves = chase = stuck = 0
+                continue
             if c == "R" and not (self.zone[0] - 10 < q[0] < self.zone[2] + 10 and self.zone[1] - 10 < q[1] < self.zone[3] + 10):
                 log("  outside the area, not digging")
                 c, self.since_fix = "X", 99
@@ -809,6 +994,15 @@ class Miner:
                     self.reset()
             if self.where:                 # always knows where we are
                 stuck = stuck + 1 if blocked else 0
+                if stuck == 2:             # something is in the way: go around it, or leave this one
+                    icon, home = AREAS[self.area]["icon"], AREAS[1]["icon"]
+                    log("  going around it")
+                    if self.walker.go(goal + ((icon[0] - home[0]) * UNIT, (home[1] - icon[1]) * UNIT), near=6, limit=12):
+                        stuck = blocked = 0
+                        continue
+                    self.locate()
+                    self.avoid.append((goal[0], goal[1], time.time() + 180))
+                    self.reset()
                 if stuck >= 5:             # a menu in the way? Stops if the map doesn't open
                     log("  can't move, checking the screen")
                     self.log.event("stuck")
@@ -843,12 +1037,17 @@ class Miner:
                 self.p[np.hypot(self.gx - goal[0], self.gy - goal[1]) < 6] *= .05
                 self.p /= self.p.sum()
             moves += 1
-            if moves > 150:
+            if moves > 150 and self.in_burst():        # there must be something: start the search afresh
+                moves = 0
+                self.reset()
+            elif moves > 150:
                 log("nothing found in 150 moves, resting 30 s before searching again")
                 self.log.event("nothing-found", lead_up=False)
                 moves = 0
                 self.reset()
                 for _ in range(30):
+                    if self.due_elsewhere():
+                        break
                     time.sleep(1)
                     self.e.shot()          # raises if the user pressed Stop
 
@@ -859,6 +1058,7 @@ if __name__ == "__main__":
     ap.add_argument("--max-rewards", type=int, default=0, help="stop after this many rewards (0 = no limit)")
     ap.add_argument("--max-digs", type=int, default=100, help="give up on a spot that is still red after this many digs")
     ap.add_argument("--no-repair", action="store_true", help="stop when the shovel breaks instead of paying for a repair")
+    ap.add_argument("--stay", action="store_true", help="stay in this area instead of following the treasures")
     ap.add_argument("--dry-run", action="store_true", help="stop at the first red spot without digging")
     args = ap.parse_args()
     emu = None
