@@ -36,22 +36,35 @@ class AutoUpdater:
             pass
         return "0.0.0"
 
+    @staticmethod
+    def _find_app_asset(release):
+        """Return the download URL of the built AutofishingApp-*.zip asset."""
+        for asset in release.get("assets", []):
+            name = asset.get("name", "")
+            if name.startswith("AutofishingApp") and name.endswith(".zip"):
+                return asset["browser_download_url"]
+        return None
+
     def check_for_updates(self):
         """Check if a newer version is available on GitHub"""
+        # Updates replace the built exe; running from source is updated with git.
+        if not getattr(sys, 'frozen', False):
+            return {"available": False}
         try:
             response = requests.get(self.api_url, timeout=5)
             if response.status_code == 200:
                 latest_release = response.json()
                 latest_version = latest_release["tag_name"].lstrip("v")
+                download_url = self._find_app_asset(latest_release)
 
                 # Compare versions
-                if self._is_newer_version(latest_version, self.current_version):
+                if download_url and self._is_newer_version(latest_version, self.current_version):
                     return {
                         "available": True,
                         "current_version": self.current_version,
                         "latest_version": latest_version,
                         "release_notes": latest_release.get("body", ""),
-                        "download_url": latest_release["zipball_url"],
+                        "download_url": download_url,
                         "release_date": latest_release["published_at"]
                     }
 
@@ -95,7 +108,7 @@ class AutoUpdater:
             if progress_callback:
                 progress_callback(0, "Downloading update...")
 
-            response = requests.get(download_url, stream=True)
+            response = requests.get(download_url, stream=True, timeout=30)
             response.raise_for_status()
 
             # Create a temporary directory
@@ -127,10 +140,17 @@ class AutoUpdater:
                     self.temp_dir, "AutoFishingExtracted")
                 zip_ref.extractall(extract_dir)
 
-                # Get the extracted folder name (usually includes repo name and commit)
-                extracted_folder = os.listdir(extract_dir)[0]
-                self.extracted_path = os.path.join(
-                    extract_dir, extracted_folder)
+                # The release zip holds the app files at its root; tolerate a
+                # single wrapping folder too.
+                entries = os.listdir(extract_dir)
+                if len(entries) == 1 and os.path.isdir(os.path.join(extract_dir, entries[0])):
+                    self.extracted_path = os.path.join(extract_dir, entries[0])
+                else:
+                    self.extracted_path = extract_dir
+                exe_name = os.path.basename(sys.executable)
+                if not os.path.isfile(os.path.join(self.extracted_path, exe_name)):
+                    raise RuntimeError(
+                        f"{exe_name} not found in the downloaded update")
 
                 if progress_callback:
                     progress_callback(75, "Update ready to install...")
@@ -143,95 +163,52 @@ class AutoUpdater:
             return False
 
     def _create_updater_script(self):
-        """Create a script that will complete the update after the main app exits"""
-        script_path = os.path.join(self.temp_dir, "finish_update.py")
+        """Write a PowerShell script that installs the update once the app exits.
 
-        # Get the path to the main executable or script
-        if getattr(sys, 'frozen', False):
-            # For PyInstaller executables
-            app_path = sys.executable
-        else:
-            # For Python scripts
-            app_path = sys.argv[0]
+        The app is a PyInstaller exe, so there is no Python to run a .py
+        helper with: sys.executable is the app itself.
+        """
+        app_path = os.path.abspath(sys.executable)
+        app_dir = os.path.dirname(app_path)
+        log_path = os.path.join(tempfile.gettempdir(), "AutofishingUpdate.log")
+        script_path = os.path.join(self.temp_dir, "finish_update.ps1")
 
-        app_dir = os.getcwd()
+        def ps(value):
+            return "'" + value.replace("'", "''") + "'"
 
-        # Files to exclude from updating (keep originals)
-        exclude_files = ['.git', '.gitignore', 'data', '__pycache__',
-                         'playground', 'build', 'dist', '.claudesync']
+        script = f"""$ErrorActionPreference = 'Continue'
+$appPath = {ps(app_path)}
+$appDir = {ps(app_dir)}
+$source = {ps(self.extracted_path)}
+$tempDir = {ps(self.temp_dir)}
+Start-Transcript -Path {ps(log_path)} -Force | Out-Null
 
-        with open(script_path, 'w') as f:
-            f.write(f"""import os
-import shutil
-import time
-import sys
-import subprocess
+# Wait for the app and its fishing worker processes (same exe) to exit.
+$deadline = (Get-Date).AddSeconds(60)
+while ((Get-Date) -lt $deadline) {{
+    $running = Get-Process -ErrorAction SilentlyContinue |
+        Where-Object {{ $_.Path -eq $appPath }}
+    if (-not $running) {{ break }}
+    Start-Sleep -Milliseconds 500
+}}
+Get-Process -ErrorAction SilentlyContinue |
+    Where-Object {{ $_.Path -eq $appPath }} |
+    Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Seconds 1
 
-def main():
-    # Wait for main application to exit
-    print("Waiting for main application to exit...")
-    time.sleep(2)
+# Copy the new files over the install; files only the user has are kept.
+robocopy $source $appDir /E /R:10 /W:1 /NP
+$code = $LASTEXITCODE
+Write-Output "robocopy exit code: $code"
 
-    source_dir = r"{self.extracted_path}"
-    dest_dir = r"{app_dir}"
-
-    # Files to exclude from updating
-    exclude_files = {exclude_files}
-
-    print("Updating files...")
-
-    # Function to copy files recursively
-    def update_files(src, dst):
-        for item in os.listdir(src):
-            s = os.path.join(src, item)
-            d = os.path.join(dst, item)
-
-            # Skip excluded directories and files
-            if item in exclude_files:
-                continue
-
-            if os.path.isdir(s):
-                if not os.path.exists(d):
-                    os.makedirs(d)
-                update_files(s, d)
-            else:
-                # Try to copy with multiple attempts (files might be locked)
-                max_attempts = 5
-                for attempt in range(max_attempts):
-                    try:
-                        shutil.copy2(s, d)
-                        break
-                    except PermissionError:
-                        if attempt < max_attempts - 1:
-                            print(f"Couldn't copy {{item}}, retrying in 1 second...")
-                            time.sleep(1)
-                        else:
-                            print(f"Failed to copy {{item}} after {{max_attempts}} attempts")
-
-    # Update all files
-    update_files(source_dir, dest_dir)
-
-    print("Update completed.")
-
-    # Start the application again
-    try:
-        if os.path.exists(r"{app_path}"):
-            subprocess.Popen([r"{app_path}"])
-    except Exception as e:
-        print(f"Error restarting application: {{str(e)}}")
-
-    # Clean up
-    try:
-        shutil.rmtree(r"{self.temp_dir}")
-    except:
-        pass
-
-    # Exit this script
-    sys.exit(0)
-
-if __name__ == "__main__":
-    main()
-""")
+Start-Process -FilePath $appPath -WorkingDirectory $appDir
+Stop-Transcript | Out-Null
+if ($code -lt 8) {{
+    Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
+}}
+"""
+        with open(script_path, 'w', encoding='utf-8-sig') as f:
+            f.write(script)
         return script_path
 
     def prompt_for_update(self, parent=None, update_info=None):
@@ -421,19 +398,14 @@ if __name__ == "__main__":
     def launch_updater_and_exit(self, updater_script):
         """Launch the updater script and exit the current application"""
         try:
-            # Start the external updater process
-            if sys.platform.startswith('win'):
-                # Hide console window on Windows
-                startupinfo = subprocess.STARTUPINFO()
-                startupinfo.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-                subprocess.Popen([sys.executable, updater_script],
-                                 startupinfo=startupinfo,
-                                 creationflags=subprocess.CREATE_NO_WINDOW)
-            else:
-                # Unix-like systems
-                subprocess.Popen([sys.executable, updater_script])
-
-            # Exit this application
+            subprocess.Popen(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-WindowStyle", "Hidden", "-File", updater_script],
+                creationflags=(subprocess.CREATE_NO_WINDOW
+                               | subprocess.CREATE_NEW_PROCESS_GROUP),
+                close_fds=True,
+            )
+            # Exit this application so its files can be replaced
             os._exit(0)
         except Exception as e:
             print(f"Error launching updater: {str(e)}")
