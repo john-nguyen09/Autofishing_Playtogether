@@ -327,6 +327,8 @@ class WindowCapture:
         return windll.user32.GetDpiForWindow(hwnd) / 96.0
 
     def onFailedReel(self):
+        if self.lockedBaloAddr or self.baloAddr not in self.baloAddresses:
+            return
         self.log(
             f"Failed reel detected, removing address {format(self.baloAddr, 'x')} from valid addresses")
         self.baloAddresses.remove(self.baloAddr)

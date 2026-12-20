@@ -31,7 +31,7 @@ k32.ReadProcessMemory.argtypes = [wt.HANDLE, ctypes.c_uint64, ctypes.c_void_p, c
 
 class FishingMemory:
     def __init__(self, pid):
-        self.addr = self.head = None       # start of the fishing object, and its signal object's first bytes
+        self.heads = {}                    # start of each fishing object found -> its signal object's first bytes
         self.matches = 0
         self.handle = k32.OpenProcess(0x0410, False, pid)      # query + read, never write
 
@@ -64,9 +64,11 @@ class FishingMemory:
         return np.flatnonzero(ok) + pre
 
     def find(self):
-        self.addr = None
+        """Start of every fishing object that looks like our character's. Usually one, but a copy left
+        behind by the game (or someone else's) can pass the check too: the caller has to choose."""
+        self.heads = {}
         if not self.handle:
-            return False
+            return []
         found = []
         for base, size in self.blocks():
             data = self.read(base, size)
@@ -78,16 +80,14 @@ class FishingMemory:
                 if start is not None and start.tobytes() == FISHING_START:
                     found.append((addr, data[i * 8:i * 8 + 8].tobytes()))
         self.matches = len(found)
-        if len(found) != 1:                # none, or ambiguous: don't guess
-            return False
-        self.addr, self.head = found[0]
-        return True
+        self.heads = dict(found)
+        return [addr for addr, _ in found]
 
-    def alive(self):
-        """False once the object is gone (game restarted, moved to another map...)."""
-        if self.addr is None:
+    def alive(self, addr):
+        """False once the object at addr is gone (game restarted, moved to another map...)."""
+        if addr not in self.heads:
             return False
-        start = self.read(self.addr, len(FISHING_START))
-        head = self.read(self.addr + FISHING_BEFORE_SIGNAL, 8)
+        start = self.read(addr, len(FISHING_START))
+        head = self.read(addr + FISHING_BEFORE_SIGNAL, 8)
         return start is not None and head is not None \
-            and start.tobytes() == FISHING_START and head.tobytes() == self.head
+            and start.tobytes() == FISHING_START and head.tobytes() == self.heads[addr]

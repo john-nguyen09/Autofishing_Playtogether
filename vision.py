@@ -1,10 +1,7 @@
 import utils
 import constants as cs
-import os
-import time
 import cv2
 import numpy as np
-from gamecapture import GRADE_NAMES
 
 
 class Vision:
@@ -204,19 +201,10 @@ class Vision:
         return best[1], best[2] if best[0] > .2 else None
 
     def captureAndGetFishColour(self):
-        """What we caught: (frame, colour from the game's own list, colour seen on the card)."""
+        """What we caught: (frame, colour from memory, colour of the card). None where it isn't a known fish."""
         frame = self.winCap.capture()
         card = self.seeCatchCard(frame)
-        seen = card[1] if card else None
-        itemId, size = self.winCap.getCaughtItem()
-        grade = self.winCap.grades.get(itemId)
-        known = GRADE_NAMES.get(grade)
-        self.log(f"caught: id {itemId}, {size} cm, grade {grade} ({known}), card colour: {seen}")
-
-        if card and card[0] == 'fish' and known != seen:
-            os.makedirs('data2', exist_ok=True)
-            name = f"data2/{int(time.time())}-{itemId}-{known}-{seen}.png"
-            cv2.imwrite(name, frame.matrix)
-            self.log(f"memory and card disagree, picture saved to {name}")
-
+        seen = card[1] if card and card[0] == 'fish' else None
+        itemId, size, known = self.winCap.getCaughtFish()
+        self.log(f'caught: id {itemId}, {size} cm, memory: {known}, card: {card}')
         return frame, known, seen
